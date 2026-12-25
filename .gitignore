@@ -1,2 +1,3 @@
 /target
 *.deb
+__pycache__/

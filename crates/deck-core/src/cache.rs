@@ -45,6 +45,28 @@ impl ListingCache {
         self.entries.push_back((path, nodes));
     }
 
+    /// Copia de las entradas, de la menos a la más reciente (para guardarlas).
+    pub fn snapshot(&self) -> Vec<(RemotePath, Arc<[Node]>)> {
+        self.entries.iter().cloned().collect()
+    }
+
+    /// Carga entradas guardadas (en el mismo orden que [`Self::snapshot`]).
+    pub fn restore(&mut self, entries: impl IntoIterator<Item = (RemotePath, Arc<[Node]>)>) {
+        for (path, nodes) in entries {
+            self.put(path, nodes);
+        }
+    }
+
+    /// ¿Está esta carpeta en la caché? (sin marcarla como reciente).
+    pub fn contains(&self, path: &RemotePath) -> bool {
+        self.position(path).is_some()
+    }
+
+    /// Listado guardado sin marcarlo como reciente.
+    pub fn peek(&self, path: &RemotePath) -> Option<&Arc<[Node]>> {
+        self.position(path).map(|i| &self.entries[i].1)
+    }
+
     /// Olvida una carpeta (tras cambiar su contenido).
     pub fn invalidate(&mut self, path: &RemotePath) {
         if let Some(i) = self.position(path) {

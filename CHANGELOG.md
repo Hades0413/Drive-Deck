@@ -3,6 +3,32 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y
 [versionado semántico](https://semver.org/lang/es/).
 
+## [0.3.0] - 2026-12-25
+
+### Añadido
+
+- Progreso real de subidas y descargas (bytes, velocidad, tiempo restante) leído del kernel,
+  sin ayuda del CLI. Botón para cancelar cada transferencia.
+- Dos transferencias a la vez y reintento automático si se corta la red (sin duplicar nada).
+- Arranque instantáneo: la última copia de cada carpeta se guarda en disco (privada) y se
+  muestra mientras conecta; sin conexión, se sigue viendo con un aviso.
+- Precarga de subcarpetas: entrar en ellas es inmediato.
+- «Abrir con → Drive Deck» y `drive-deck archivo…`: sube a la carpeta abierta. Extensión para
+  Archivos («Subir a Proton Drive») si está instalado `python3-nautilus`.
+- Vista previa con `Espacio` (imágenes y texto) y miniaturas de las imágenes.
+- Al cerrar con transferencias en curso, terminan en segundo plano; avisos del sistema.
+- Preferencias (`Ctrl+,`): miniaturas, segundo plano y avisos.
+- CI: auditoría de dependencias con cargo-deny.
+
+### Cambiado
+
+- Abrir archivos grandes pasa por el panel de transferencias (con progreso y cancelable).
+
+### Corregido
+
+- Lanzar `drive-deck` por segunda vez ya no borra las copias temporales de la instancia abierta
+  (podía afectar a una subida protegida en curso).
+
 ## [0.2.0] - 2026-12-25
 
 ### Añadido
@@ -45,5 +71,6 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y
 - CI (formato, clippy, pruebas, validación de archivos de escritorio) y release con `.deb`,
   SHA256SUMS y procedencia firmada.
 
+[0.3.0]: https://github.com/Hades0413/Drive-Deck/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Hades0413/Drive-Deck/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Hades0413/Drive-Deck/releases/tag/v0.1.0

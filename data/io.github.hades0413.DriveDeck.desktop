@@ -3,10 +3,12 @@ Type=Application
 Name=Drive Deck
 GenericName=Cliente de almacenamiento en la nube
 Comment=Explora, sube y comparte tus archivos de Proton Drive
-Exec=drive-deck
+Exec=drive-deck %U
 Icon=io.github.hades0413.DriveDeck
 Terminal=false
 Categories=GTK;GNOME;Network;FileTransfer;
 Keywords=proton;drive;nube;cloud;archivos;files;sync;
 StartupNotify=true
 SingleMainWindow=true
+# «Abrir con → Drive Deck» sube el archivo o la carpeta.
+MimeType=application/octet-stream;inode/directory;

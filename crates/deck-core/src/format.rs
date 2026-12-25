@@ -1,4 +1,4 @@
-//! Presentación de datos (en español): tamaños y fechas.
+//! Presentación de datos (en español): tamaños, duraciones y fechas.
 
 /// Tamaño legible con unidades binarias y coma decimal: `1,5 MB`.
 pub fn size(bytes: u64) -> String {
@@ -18,6 +18,22 @@ pub fn size(bytes: u64) -> String {
         format!("{value:.1}")
     };
     format!("{} {}", text.replace('.', ","), UNITS[unit])
+}
+
+/// Tiempo restante aproximado: `45 s`, `3 min`, `1 h 5 min`.
+pub fn duration(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs.div_ceil(60)),
+        _ => {
+            let (h, m) = (secs / 3600, (secs % 3600) / 60);
+            if m == 0 {
+                format!("{h} h")
+            } else {
+                format!("{h} h {m} min")
+            }
+        }
+    }
 }
 
 /// `2026-11-02T09:14:00.000Z` → `2026-11-02 09:14` (UTC). La interfaz puede
@@ -43,6 +59,14 @@ mod tests {
         assert_eq!(size(1536), "1,5 KB");
         assert_eq!(size(482_133), "471 KB");
         assert_eq!(size(5 * 1024 * 1024 * 1024), "5,0 GB");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration(45), "45 s");
+        assert_eq!(duration(61), "2 min");
+        assert_eq!(duration(3600), "1 h");
+        assert_eq!(duration(3900), "1 h 5 min");
     }
 
     #[test]
