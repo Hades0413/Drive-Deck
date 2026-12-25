@@ -20,7 +20,8 @@ handle() {
       case "${3:-}" in
         /my-files) echo "[$(node a Proyectos folder '' 2026-12-20 true 0),$(node b Facturas folder '' 2026-11-02 false 0),$(node c 'Fotos viaje' folder '' 2026-10-11 false 0),$(node d 'Informe anual 2026.pdf' file application/pdf 2026-12-18 false 482133),$(node e 'presupuesto.xlsx' file application/vnd.ms-excel 2026-12-01 true 91230),$(node f 'demo.mp4' file video/mp4 2026-09-30 false 734003200),$(node g 'notas.md' file text/markdown 2026-12-22 false 2048),$(node h 'backup-dotfiles.tar.zst' file application/zstd 2026-12-24 false 15728640),$(node i 'playa.png' file image/png 2026-12-23 false 1200)]";;
         /trash) echo "[$(node t 'borrador viejo.docx' file application/msword 2026-08-01 false 33000)]";;
-        /my-files/*|/devices|/shared-by-me|/shared-with-me|/photos) echo "[]";;
+        /my-files/*|/devices|/shared-by-me|/shared-with-me) echo "[]";;
+        /photos) echo "[$(node p1 'atardecer.png' file image/png 2026-12-20 false 1200)]";;
         *) echo "Node not found: ${3:-}" >&2;;
       esac;;
     "filesystem upload")
@@ -42,7 +43,20 @@ handle() {
       for a in "${@:3}"; do case "$a" in /my-files/*|/photos/*) name="${a##*/}";; esac; done
       if [ -n "${name:-}" ] && [ -d "$dest" ]; then echo "$PNG" | base64 -d > "$dest/$name"; fi
       echo '{"transferredItems":1,"transferredBytes":1200,"skippedItems":0,"failedItems":0,"failures":[]}';;
-    "sharing set-url") echo '{"urlAccess":{"url":"https://drive.proton.me/urls/FAKE#k"}}';;
+    "sharing set-url")
+      role=viewer; pw=null; exp=null
+      while [ $# -gt 0 ]; do case "$1" in
+        --role) role="$2"; shift;; --password) pw="\"$2\""; shift;; --expiration) exp="\"${2}T00:00:00.000Z\""; shift;;
+      esac; shift; done
+      echo "{\"urlAccess\":{\"url\":\"https://drive.proton.me/urls/FAKE#k\",\"role\":\"$role\",\"customPassword\":$pw,\"expirationTime\":$exp,\"numberOfInitializedDownloads\":0}}";;
+    "sharing status")
+      case "${3:-}" in
+        /my-files/Proyectos) echo '{"protonInvitations":[{"inviteeEmail":"lucia@example.com","role":"editor"}],"nonProtonInvitations":[],"members":[{"email":"marco@example.org","role":"viewer"}],"urlAccess":{"url":"https://drive.proton.me/urls/FAKE#k","role":"viewer","customPassword":"Secreta-2027","expirationTime":"2027-03-01T00:00:00.000Z","numberOfInitializedDownloads":12},"editorsCanShare":false}';;
+        *) echo 'undefined';;
+      esac;;
+    "invitation list") echo '[{"uid":"inv-1","node":{"name":{"value":"Plan de viaje"}},"inviterEmail":"ana@example.com","role":"editor"}]';;
+    "album list") echo "[$(node al 'Verano 2026' album '' 2026-08-15 false 0)]";;
+    "album photos") echo '[]';;
     *) echo '[]';;
   esac
 }

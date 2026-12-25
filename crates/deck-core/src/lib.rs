@@ -13,6 +13,7 @@ pub mod listing;
 pub mod node;
 pub mod path;
 pub mod ports;
+pub mod sharing;
 pub mod transfer;
 
 pub use actions::{Action, Outcome, Refresh};
@@ -20,5 +21,8 @@ pub use cache::ListingCache;
 pub use error::{DriveError, DriveResult};
 pub use node::{Node, NodeKind};
 pub use path::{RemotePath, Section};
-pub use ports::{AuthService, Browser, DriveService, Editor, Sharing, Transfers};
+pub use ports::{
+    Albums, AuthService, Browser, DriveService, Editor, Invitations, Sharing, Transfers,
+};
+pub use sharing::{Invitation, LinkSettings, Member, PublicLink, Role, Secret, ShareStatus};
 pub use transfer::{ConflictPolicy, TransferFailure, TransferSummary, TransferWatch};

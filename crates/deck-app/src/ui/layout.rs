@@ -58,6 +58,7 @@ pub struct Layout {
     pub empty: InfoPage,
     pub transfers: TransfersPanel,
     pub paste_banner: adw::Banner,
+    pub invite_banner: adw::Banner,
     pub trash_banner: adw::Banner,
     pub action_bar: gtk::ActionBar,
     pub selection_label: gtk::Label,
@@ -66,6 +67,8 @@ pub struct Layout {
     pub btn_download: gtk::Button,
     pub btn_link: gtk::Button,
     pub btn_cut: gtk::Button,
+    pub btn_copy: gtk::Button,
+    pub btn_album: gtk::Button,
     pub btn_rename: gtk::Button,
     pub btn_trash: gtk::Button,
     pub btn_restore: gtk::Button,
@@ -81,6 +84,18 @@ fn labeled_button(icon: &str, label: &str) -> gtk::Button {
             .build(),
     ));
     b.add_css_class("flat");
+    b
+}
+
+/// Botón solo con icono (acciones secundarias): la descripción sale al pasar
+/// el ratón y la leen los lectores de pantalla.
+fn icon_button(icon: &str, description: &str) -> gtk::Button {
+    let b = gtk::Button::builder()
+        .icon_name(icon)
+        .tooltip_text(description)
+        .css_classes(["flat"])
+        .build();
+    b.update_property(&[gtk::accessible::Property::Label(description)]);
     b
 }
 
@@ -105,6 +120,7 @@ fn new_menu() -> gtk::gio::Menu {
     menu.append_section(None, &upload);
     let create = gtk::gio::Menu::new();
     create.append(Some("Carpeta nueva…"), Some("win.new-folder"));
+    create.append(Some("Álbum nuevo…"), Some("win.new-album"));
     menu.append_section(None, &create);
     let protected = gtk::gio::Menu::new();
     protected.append(
@@ -290,6 +306,7 @@ impl Layout {
             .build();
 
         let paste_banner = adw::Banner::builder().button_label("Mover aquí").build();
+        let invite_banner = adw::Banner::builder().button_label("Ver").build();
         let trash_banner = adw::Banner::builder()
             .title("Lo que está en la papelera se puede restaurar o borrar para siempre")
             .button_label("Vaciar papelera")
@@ -341,9 +358,12 @@ impl Layout {
         let btn_preview = labeled_button("view-reveal-symbolic", "Vista previa");
         btn_preview.set_tooltip_text(Some("Vista previa (Espacio)"));
         let btn_download = labeled_button("folder-download-symbolic", "Descargar");
-        let btn_link = labeled_button("insert-link-symbolic", "Enlace");
-        let btn_cut = labeled_button("edit-cut-symbolic", "Mover");
-        let btn_rename = labeled_button("document-edit-symbolic", "Renombrar");
+        let btn_link = labeled_button("emblem-shared-symbolic", "Compartir");
+        btn_link.set_tooltip_text(Some("Enlace público y personas con acceso"));
+        let btn_cut = icon_button("edit-cut-symbolic", "Mover a otra carpeta (Ctrl+X)");
+        let btn_copy = icon_button("edit-copy-symbolic", "Copiar a otra carpeta (Ctrl+C)");
+        let btn_album = icon_button("view-grid-symbolic", "Añadir a un álbum");
+        let btn_rename = icon_button("document-edit-symbolic", "Renombrar (F2)");
         let btn_trash = labeled_button("user-trash-symbolic", "Papelera");
         let btn_restore = labeled_button("edit-undo-symbolic", "Restaurar");
         let btn_delete = labeled_button("edit-delete-symbolic", "Borrar para siempre");
@@ -356,6 +376,8 @@ impl Layout {
             &btn_trash,
             &btn_rename,
             &btn_cut,
+            &btn_copy,
+            &btn_album,
             &btn_link,
             &btn_download,
             &btn_open,
@@ -366,6 +388,7 @@ impl Layout {
 
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&paste_banner);
+        body.append(&invite_banner);
         body.append(&trash_banner);
         body.append(&columns);
         body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -431,6 +454,7 @@ impl Layout {
             empty,
             transfers,
             paste_banner,
+            invite_banner,
             trash_banner,
             action_bar,
             selection_label,
@@ -439,6 +463,8 @@ impl Layout {
             btn_download,
             btn_link,
             btn_cut,
+            btn_copy,
+            btn_album,
             btn_rename,
             btn_trash,
             btn_restore,

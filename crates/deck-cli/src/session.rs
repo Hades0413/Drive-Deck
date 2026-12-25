@@ -111,7 +111,7 @@ impl Shell {
             self.spawn_reaper();
         }
         let live = guard.as_mut().expect("arrancado");
-        tracing::debug!(?args, "shell");
+        tracing::debug!(args = ?crate::args::redacted(args), "shell");
         match tokio::time::timeout(timeout, exchange(live, &line)).await {
             Ok(Ok(reply)) => {
                 live.last_used = Instant::now();

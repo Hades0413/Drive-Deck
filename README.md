@@ -10,7 +10,7 @@ Rust y construido sobre el **CLI oficial** de Proton Drive.
 
 | Función | Cómo |
 | --- | --- |
-| Explorar Mis archivos, Dispositivos, Fotos, Compartido, Compartido conmigo y Papelera | Barra lateral + tabla Nombre · Modificado · Tamaño, ordenable con un clic |
+| Explorar Mis archivos, Dispositivos, Fotos, Álbumes, Compartido, Compartido conmigo y Papelera | Barra lateral + tabla Nombre · Modificado · Tamaño, ordenable con un clic |
 | Subir archivos y carpetas | Botón **Nuevo**, `Ctrl+U` o **arrastrar y soltar** desde el gestor de archivos |
 | Subir archivos **protegidos** (de root u otros usuarios) | La app lo detecta y pide la contraseña del equipo con la ventana del sistema (polkit); también «Subir desde una ruta protegida…» |
 | Panel de transferencias | **Progreso real**, velocidad y tiempo restante; **cancelar**; dos a la vez; reintento automático si se corta la red; **Compartir** al terminar una subida |
@@ -23,9 +23,11 @@ Rust y construido sobre el **CLI oficial** de Proton Drive.
 | Repetidos al subir | Pregunta: nueva versión (no se pierde nada), conservar ambos u omitir |
 | Descargar | Elige carpeta; nunca pisa archivos locales (renombra) |
 | Abrir | Doble clic: descarga temporal y abre con la app predeterminada (los grandes, con progreso y cancelables) |
-| Nueva carpeta, renombrar, mover (cortar/pegar) | `Ctrl+Shift+N`, `F2`, `Ctrl+X`/`Ctrl+V` |
+| Nueva carpeta, renombrar, mover y copiar | `Ctrl+Shift+N`, `F2`, `Ctrl+X`/`Ctrl+C` y `Ctrl+V` en la carpeta de destino |
 | Papelera | `Supr` envía a la papelera con **Deshacer**; restaurar, borrar para siempre, vaciar |
-| Enlace público | Crea y copia el enlace; si ya existe, copiar o quitar |
+| Compartir | Enlace público de **lector o editor**, con **contraseña** y **caducidad** opcionales; invitar por correo, ver quién tiene acceso (e invitaciones pendientes) y quitarlo |
+| Invitaciones recibidas | Aviso en «Compartido conmigo» para aceptarlas o rechazarlas |
+| Álbumes | Verlos, crear (Nuevo › Álbum nuevo), borrar y añadir fotos desde «Fotos» |
 | Filtrar y ordenar | `Ctrl+F` (ignora mayúsculas y tildes); por nombre, tamaño o fecha |
 | Motor | Instalación y actualización del CLI desde proton.me, verificada con SHA-512 |
 
@@ -44,8 +46,11 @@ Rust y construido sobre el **CLI oficial** de Proton Drive.
   valida las rutas (absolutas, sin `..`, sin comodines ni opciones) y entrega un flujo `tar`
   por stdout. La app lo extrae como tu usuario en una carpeta privada (0700), sube desde ahí
   y la borra siempre, también si hay error.
-- **Contraseñas de enlace.** No se ofrecen: el CLI solo las admite como argumento,
-  visible para otros procesos del equipo.
+- **Contraseñas de enlace sin exponer.** El CLI solo las admite como argumento, que
+  cualquier proceso del equipo podría leer con `ps`. Drive Deck las envía **únicamente por
+  la entrada** de su sesión del CLI (un proceso ya abierto, sin argumentos); si la sesión no
+  está disponible, falla en vez de lanzar un proceso aparte. Los registros las tapan y el
+  tipo que las guarda nunca se imprime.
 - `unsafe_code = "forbid"` en todo el workspace.
 
 ## Arquitectura

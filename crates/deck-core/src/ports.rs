@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use crate::error::DriveResult;
 use crate::node::Node;
 use crate::path::RemotePath;
+use crate::sharing::{Invitation, LinkSettings, PublicLink, Role, ShareStatus};
 use crate::transfer::{ConflictPolicy, TransferSummary, TransferWatch};
 
 /// Inicio y cierre de sesión.
@@ -46,6 +47,8 @@ pub trait Editor: Send + Sync {
     /// Borra para siempre (solo elementos ya en la papelera).
     async fn delete_forever(&self, items: &[RemotePath]) -> DriveResult<()>;
     async fn empty_trash(&self) -> DriveResult<()>;
+    /// Copia `items` dentro de `target` (también entre secciones).
+    async fn copy_to(&self, items: &[RemotePath], target: &RemotePath) -> DriveResult<()>;
 }
 
 /// Subidas y descargas. `watch` recibe el progreso si el motor puede darlo.
@@ -80,15 +83,61 @@ pub trait Transfers: Send + Sync {
     }
 }
 
-/// Enlaces públicos.
+/// Compartir: enlaces públicos y personas con acceso.
 #[async_trait]
 pub trait Sharing: Send + Sync {
-    /// Crea (o devuelve) el enlace público de solo lectura y lo devuelve.
+    /// Enlace actual y personas con acceso.
+    async fn share_status(&self, path: &RemotePath) -> DriveResult<ShareStatus>;
+
+    /// Dirección del enlace público: la del existente (sin tocar su
+    /// contraseña ni su caducidad) o una nueva de solo lectura.
     async fn public_link(&self, path: &RemotePath) -> DriveResult<String>;
+
+    /// Crea o reconfigura el enlace (sustituye la configuración anterior).
+    async fn set_public_link(
+        &self,
+        path: &RemotePath,
+        settings: &LinkSettings,
+    ) -> DriveResult<PublicLink>;
+
     async fn remove_public_link(&self, path: &RemotePath) -> DriveResult<()>;
+
+    /// Invita por correo (o cambia el permiso de quien ya tiene acceso).
+    async fn invite(
+        &self,
+        path: &RemotePath,
+        emails: &[String],
+        role: Role,
+        message: Option<&str>,
+    ) -> DriveResult<()>;
+
+    /// Quita el acceso (o la invitación pendiente) de una persona.
+    async fn remove_member(&self, path: &RemotePath, email: &str) -> DriveResult<()>;
+}
+
+/// Invitaciones que otras personas te han enviado.
+#[async_trait]
+pub trait Invitations: Send + Sync {
+    async fn invitations(&self) -> DriveResult<Vec<Invitation>>;
+    async fn accept_invitation(&self, uid: &str) -> DriveResult<()>;
+    async fn reject_invitation(&self, uid: &str) -> DriveResult<()>;
+}
+
+/// Álbumes de fotos (`/albums/<nombre>`; se listan con [`Browser::list`]).
+#[async_trait]
+pub trait Albums: Send + Sync {
+    async fn create_album(&self, name: &str) -> DriveResult<()>;
+    async fn delete_album(&self, album: &RemotePath) -> DriveResult<()>;
+    async fn add_to_album(&self, album: &RemotePath, photos: &[RemotePath]) -> DriveResult<()>;
 }
 
 /// Todo junto: lo que implementa un motor completo.
-pub trait DriveService: AuthService + Browser + Editor + Transfers + Sharing {}
+pub trait DriveService:
+    AuthService + Browser + Editor + Transfers + Sharing + Invitations + Albums
+{
+}
 
-impl<T: AuthService + Browser + Editor + Transfers + Sharing> DriveService for T {}
+impl<T: AuthService + Browser + Editor + Transfers + Sharing + Invitations + Albums> DriveService
+    for T
+{
+}

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use deck_core::{ConflictPolicy, RemotePath};
+use deck_core::{ConflictPolicy, LinkSettings, RemotePath, Role};
 
 fn v(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| (*s).to_owned()).collect()
@@ -98,11 +98,119 @@ pub fn download(items: &[RemotePath], local_dir: &Path, policy: ConflictPolicy) 
     a
 }
 
-/// Enlace público de solo lectura. La contraseña del enlace no se pasa aquí: el
-/// CLI solo la admite como argumento, visible para otros procesos del equipo.
+/// Enlace público de solo lectura, sin contraseña ni caducidad.
 pub fn set_public_link(path: &RemotePath) -> Vec<String> {
-    let mut a = v(&["sharing", "set-url", "--role", "viewer"]);
+    set_url(path, &LinkSettings::default())
+}
+
+/// Enlace con su configuración. **Lleva la contraseña**: solo se envía por la
+/// entrada del shell del CLI (nunca como argumento de un proceso, que vería
+/// cualquiera con `ps`) y los registros la tapan con [`redacted`].
+pub fn set_url(path: &RemotePath, settings: &LinkSettings) -> Vec<String> {
+    let mut a = v(&["sharing", "set-url", "--role", settings.role.engine()]);
+    if let Some(p) = &settings.password {
+        a.extend(["--password".to_owned(), p.expose().to_owned()]);
+    }
+    if let Some(d) = &settings.expires {
+        a.extend(["--expiration".to_owned(), d.clone()]);
+    }
     a.push(path.to_engine());
+    a
+}
+
+/// ¿Lleva algo que no puede ir en la línea de órdenes de un proceso?
+pub fn is_sensitive(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--password")
+}
+
+/// Copia para registros: el valor que sigue a `--password` se tapa.
+pub fn redacted(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut hide = false;
+    for a in args {
+        out.push(if hide {
+            "•••".to_owned()
+        } else {
+            a.clone()
+        });
+        hide = a == "--password";
+    }
+    out
+}
+
+pub fn share_status(path: &RemotePath) -> Vec<String> {
+    let mut a = v(&["sharing", "status"]);
+    a.push(path.to_engine());
+    a
+}
+
+pub fn invite(
+    path: &RemotePath,
+    emails: &[String],
+    role: Role,
+    message: Option<&str>,
+) -> Vec<String> {
+    let mut a = v(&["sharing", "invite"]);
+    for e in emails {
+        a.extend(["-u".to_owned(), e.trim().to_owned()]);
+    }
+    a.extend(["-r".to_owned(), role.engine().to_owned()]);
+    if let Some(m) = message.map(str::trim).filter(|m| !m.is_empty()) {
+        a.extend(["-m".to_owned(), m.to_owned()]);
+    }
+    a.push(path.to_engine());
+    a
+}
+
+pub fn remove_member(path: &RemotePath, email: &str) -> Vec<String> {
+    let mut a = v(&["sharing", "remove", "-e", email.trim()]);
+    a.push(path.to_engine());
+    a
+}
+
+pub fn copy(items: &[RemotePath], target: &RemotePath) -> Vec<String> {
+    let mut a = v(&["filesystem", "copy"]);
+    a.extend(paths(items));
+    a.push(target.to_engine());
+    a
+}
+
+pub fn invitations() -> Vec<String> {
+    v(&["invitation", "list"])
+}
+
+pub fn accept_invitation(uid: &str) -> Vec<String> {
+    v(&["invitation", "accept", uid])
+}
+
+pub fn reject_invitation(uid: &str) -> Vec<String> {
+    v(&["invitation", "reject", uid])
+}
+
+pub fn albums() -> Vec<String> {
+    v(&["album", "list"])
+}
+
+pub fn album_photos(album: &RemotePath) -> Vec<String> {
+    let mut a = v(&["album", "photos"]);
+    a.push(album.to_engine());
+    a
+}
+
+pub fn create_album(name: &str) -> Vec<String> {
+    v(&["album", "create", name])
+}
+
+pub fn delete_album(album: &RemotePath) -> Vec<String> {
+    let mut a = v(&["album", "delete"]);
+    a.push(album.to_engine());
+    a
+}
+
+pub fn add_to_album(album: &RemotePath, photos: &[RemotePath]) -> Vec<String> {
+    let mut a = v(&["album", "add-photo"]);
+    a.push(album.to_engine());
+    a.extend(paths(photos));
     a
 }
 
@@ -169,5 +277,58 @@ mod tests {
             ]
         );
         assert!(!set_public_link(&docs).iter().any(|s| s == "--password"));
+    }
+
+    #[test]
+    fn link_settings_and_redaction() {
+        let docs = RemotePath::root(Section::MyFiles).child("Docs").unwrap();
+        let s = LinkSettings {
+            role: Role::Editor,
+            password: Some(deck_core::Secret::new("secreta-123")),
+            expires: Some("2027-01-10".into()),
+        };
+        let a = set_url(&docs, &s);
+        assert_eq!(
+            a,
+            [
+                "sharing",
+                "set-url",
+                "--role",
+                "editor",
+                "--password",
+                "secreta-123",
+                "--expiration",
+                "2027-01-10",
+                "/my-files/Docs"
+            ]
+        );
+        assert!(is_sensitive(&a));
+        let shown = redacted(&a);
+        assert!(!shown.iter().any(|x| x.contains("secreta")));
+        assert_eq!(shown[5], "•••");
+        assert!(!is_sensitive(&set_public_link(&docs)));
+        assert_eq!(
+            invite(
+                &docs,
+                &["a@example.com".into(), "b@example.org".into()],
+                Role::Viewer,
+                Some(" hola ")
+            ),
+            [
+                "sharing",
+                "invite",
+                "-u",
+                "a@example.com",
+                "-u",
+                "b@example.org",
+                "-r",
+                "viewer",
+                "-m",
+                "hola",
+                "/my-files/Docs"
+            ]
+        );
+        let albums = RemotePath::root(Section::Albums).child("Viaje").unwrap();
+        assert_eq!(album_photos(&albums), ["album", "photos", "/albums/Viaje"]);
     }
 }
