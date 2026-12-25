@@ -1,4 +1,15 @@
 //! [`ProtonCli`]: los puertos de `deck-core` implementados con el CLI oficial.
+//!
+//! Tres vías, cada una con su cola:
+//! - **sesión** ([`Shell`]): un CLI interactivo que se mantiene abierto para las
+//!   operaciones rápidas (listar, renombrar, mover, enlaces, abrir). Evita los
+//!   ~3 s de arranque por operación; se cierra solo tras 2 min sin uso.
+//! - **transferencias** ([`Runner`]): un proceso por subida o descarga, para que
+//!   lo largo no bloquee la navegación.
+//! - **cuenta** ([`Runner`]): iniciar y cerrar sesión.
+//!
+//! Si la sesión no puede arrancar, las operaciones rápidas usan un proceso
+//! aparte como antes: más lento, pero funciona igual.
 
 use std::path::{Path, PathBuf};
 
@@ -7,53 +18,84 @@ use deck_core::{
     AuthService, Browser, ConflictPolicy, DriveError, DriveResult, Editor, Node, RemotePath,
     Sharing, TransferSummary, Transfers, path::validate_name,
 };
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::args;
 use crate::json::{self, CliBatchItem, CliNode, CliTransfer};
-use crate::runner::{Runner, timeouts};
+use crate::runner::{Runner, classify, timeouts};
+use crate::session::Shell;
 
-/// Dos colas independientes: las operaciones rápidas (listar, renombrar…) no
-/// esperan a que termine una subida o descarga larga. Dentro de cada cola, de
-/// una en una.
 #[derive(Debug, Clone)]
 pub struct ProtonCli {
-    runner: Runner,
+    shell: Shell,
+    fallback: Runner,
     transfers: Runner,
+    account: Runner,
 }
 
 impl ProtonCli {
     pub fn new(binary: PathBuf) -> Self {
         Self {
-            runner: Runner::new(binary.clone()),
-            transfers: Runner::new(binary),
+            shell: Shell::new(binary.clone()),
+            fallback: Runner::new(binary.clone()),
+            transfers: Runner::new(binary.clone()),
+            account: Runner::new(binary),
         }
     }
 
-    /// Ejecuta una operación por lotes y convierte los fallos parciales en error
-    /// (el CLI termina con éxito aunque fallen algunos elementos).
+    /// Operación rápida: devuelve stdout si fue bien.
+    async fn quick(&self, args: Vec<String>) -> DriveResult<String> {
+        match self.shell.run(&args, timeouts::QUICK).await {
+            Ok(reply) => {
+                // En el shell no hay código de salida: error = nada en stdout y
+                // un mensaje en stderr.
+                if reply.stdout.is_empty() && !reply.stderr.trim().is_empty() {
+                    let err = classify(&reply.stderr);
+                    if err == DriveError::AuthRequired {
+                        self.shell.reset().await;
+                    }
+                    Err(err)
+                } else {
+                    Ok(reply.stdout)
+                }
+            }
+            Err(DriveError::EngineMissing) => Err(DriveError::EngineMissing),
+            // La sesión no arranca: proceso aparte, como antes.
+            Err(e @ (DriveError::Io(_) | DriveError::Engine(_))) => {
+                tracing::info!("sesión no disponible ({e}); uso un proceso aparte");
+                Ok(self.fallback.run_ok(&args, timeouts::QUICK).await?.stdout)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn quick_json<T: DeserializeOwned>(&self, args: Vec<String>) -> DriveResult<T> {
+        let out = self.quick(args).await?;
+        serde_json::from_str(out.trim())
+            .map_err(|e| DriveError::Engine(format!("respuesta inesperada del CLI: {e}")))
+    }
+
+    /// Operación por lotes: los fallos parciales se convierten en error (el CLI
+    /// los da por buenos).
     async fn batch(&self, args: Vec<String>) -> DriveResult<()> {
-        let out = self.runner.run_ok(&args, timeouts::QUICK).await?;
-        let text = out.stdout.trim();
+        let out = self.quick(args).await?;
+        let text = out.trim();
         if text.is_empty() {
             return Ok(());
         }
         match serde_json::from_str::<Vec<CliBatchItem>>(text) {
-            Ok(items) => match json::batch_errors(&items) {
-                Some(msg) => Err(DriveError::Engine(msg)),
-                None => Ok(()),
-            },
-            // Algunas operaciones no devuelven lote: con éxito basta.
+            Ok(items) => json::batch_errors(&items).map_or(Ok(()), |m| Err(DriveError::Engine(m))),
             Err(_) => Ok(()),
         }
     }
 
     async fn transfer(&self, args: Vec<String>) -> DriveResult<TransferSummary> {
-        // upload/download terminan con código 1 si falla algún elemento, pero
-        // aun así imprimen el resumen: se usa si existe.
+        // Sale con 1 si falla algún elemento, pero imprime el resumen igualmente.
         let out = self.transfers.run(&args, timeouts::TRANSFER).await?;
         match serde_json::from_str::<CliTransfer>(out.stdout.trim()) {
             Ok(summary) => Ok(summary.into()),
-            Err(_) if !out.success => Err(crate::runner::classify(&out.stderr)),
+            Err(_) if !out.success => Err(classify(&out.stderr)),
             Err(e) => Err(DriveError::Engine(format!("resumen ilegible: {e}"))),
         }
     }
@@ -70,12 +112,9 @@ fn non_empty(items: &[RemotePath]) -> DriveResult<()> {
 #[async_trait]
 impl AuthService for ProtonCli {
     async fn is_signed_in(&self) -> DriveResult<bool> {
+        // De paso arranca la sesión: la primera carpeta ya sale rápida.
         let root = RemotePath::root(deck_core::Section::MyFiles);
-        match self
-            .runner
-            .run_ok(&args::info(&root), timeouts::QUICK)
-            .await
-        {
+        match self.quick(args::info(&root)).await {
             Ok(_) => Ok(true),
             Err(DriveError::AuthRequired) => Ok(false),
             Err(e) => Err(e),
@@ -83,8 +122,9 @@ impl AuthService for ProtonCli {
     }
 
     async fn sign_in(&self, on_url: Box<dyn FnOnce(String) + Send>) -> DriveResult<()> {
+        self.shell.reset().await;
         let mut on_url = Some(on_url);
-        self.runner
+        self.account
             .run_streaming(&args::sign_in(), timeouts::SIGN_IN, |line| {
                 if let Some(url) = json::sign_in_url(line)
                     && let Some(f) = on_url.take()
@@ -96,7 +136,8 @@ impl AuthService for ProtonCli {
     }
 
     async fn sign_out(&self) -> DriveResult<()> {
-        self.runner
+        self.shell.reset().await;
+        self.account
             .run_ok(&args::sign_out(), timeouts::QUICK)
             .await
             .map(drop)
@@ -106,11 +147,16 @@ impl AuthService for ProtonCli {
 #[async_trait]
 impl Browser for ProtonCli {
     async fn list(&self, path: &RemotePath) -> DriveResult<Vec<Node>> {
-        let nodes: Vec<CliNode> = self
-            .runner
-            .run_json(&args::list(path), timeouts::QUICK)
-            .await?;
+        let nodes: Vec<CliNode> = self.quick_json(args::list(path)).await?;
         Ok(nodes.into_iter().map(Node::from).collect())
+    }
+
+    async fn folder_size(&self, path: &RemotePath) -> DriveResult<u64> {
+        #[derive(Deserialize)]
+        struct Size {
+            size: u64,
+        }
+        Ok(self.quick_json::<Size>(args::size(path)).await?.size)
     }
 }
 
@@ -123,16 +169,14 @@ impl Editor for ProtonCli {
                 "aquí no se pueden crear carpetas".into(),
             ));
         }
-        self.runner
-            .run_ok(&args::create_folder(parent, name.trim()), timeouts::QUICK)
+        self.quick(args::create_folder(parent, name.trim()))
             .await
             .map(drop)
     }
 
     async fn rename(&self, path: &RemotePath, new_name: &str) -> DriveResult<()> {
         validate_name(new_name)?;
-        self.runner
-            .run_ok(&args::rename(path, new_name.trim()), timeouts::QUICK)
+        self.quick(args::rename(path, new_name.trim()))
             .await
             .map(drop)
     }
@@ -163,10 +207,7 @@ impl Editor for ProtonCli {
     }
 
     async fn empty_trash(&self) -> DriveResult<()> {
-        self.runner
-            .run_ok(&args::empty_trash(), timeouts::QUICK)
-            .await
-            .map(drop)
+        self.quick(args::empty_trash()).await.map(drop)
     }
 }
 
@@ -201,24 +242,31 @@ impl Transfers for ProtonCli {
         self.transfer(args::download(items, local_dir, policy))
             .await
     }
+
+    /// Por la sesión abierta: abrir un archivo deja de pagar el arranque.
+    async fn fetch(&self, item: &RemotePath, local_dir: &Path) -> DriveResult<TransferSummary> {
+        let args = args::download(
+            std::slice::from_ref(item),
+            local_dir,
+            ConflictPolicy::Replace,
+        );
+        let out = self.quick(args).await?;
+        serde_json::from_str::<CliTransfer>(out.trim())
+            .map(Into::into)
+            .map_err(|e| DriveError::Engine(format!("resumen ilegible: {e}")))
+    }
 }
 
 #[async_trait]
 impl Sharing for ProtonCli {
     async fn public_link(&self, path: &RemotePath) -> DriveResult<String> {
-        let v: serde_json::Value = self
-            .runner
-            .run_json(&args::set_public_link(path), timeouts::QUICK)
-            .await?;
+        let v: serde_json::Value = self.quick_json(args::set_public_link(path)).await?;
         json::find_public_url(&v)
             .ok_or_else(|| DriveError::Engine("el CLI no devolvió el enlace".into()))
     }
 
     async fn remove_public_link(&self, path: &RemotePath) -> DriveResult<()> {
-        self.runner
-            .run_ok(&args::remove_public_link(path), timeouts::QUICK)
-            .await
-            .map(drop)
+        self.quick(args::remove_public_link(path)).await.map(drop)
     }
 }
 
@@ -257,5 +305,34 @@ mod tests {
             Err(DriveError::NotFound(_))
         ));
         assert_eq!(cli.list(&root).await, Err(DriveError::EngineMissing));
+    }
+
+    /// Con la sesión real de esta máquina: solo lectura.
+    #[tokio::test]
+    #[ignore = "usa la cuenta de Proton Drive del equipo"]
+    async fn real_session_is_fast_after_warmup() {
+        let bin = crate::CliInstaller::default()
+            .find()
+            .expect("CLI instalado");
+        let cli = ProtonCli::new(bin);
+        let t = std::time::Instant::now();
+        assert!(cli.is_signed_in().await.unwrap());
+        let warmup = t.elapsed();
+        let root = RemotePath::root(Section::MyFiles);
+        let t = std::time::Instant::now();
+        let first = cli.list(&root).await.unwrap();
+        let second = cli.list(&root).await.unwrap();
+        let size = cli.folder_size(&root).await.unwrap();
+        let elapsed = t.elapsed();
+        eprintln!(
+            "arranque {warmup:?}; 2 listados + tamaño: {elapsed:?} ({} elementos, {size} bytes)",
+            first.len()
+        );
+        assert_eq!(first.len(), second.len());
+        assert!(elapsed < std::time::Duration::from_secs(4), "{elapsed:?}");
+        assert!(matches!(
+            cli.list(&root.child("no-existe-drive-deck").unwrap()).await,
+            Err(DriveError::NotFound(_))
+        ));
     }
 }

@@ -24,13 +24,18 @@ impl Services {
         Arc::new(ProtonCli::new(binary.to_path_buf()))
     }
 
-    /// Carpeta temporal para abrir archivos (se vacía al arrancar).
-    pub fn open_cache_dir() -> PathBuf {
+    /// `~/.cache/drive-deck`.
+    pub fn cache_dir() -> PathBuf {
         std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
             .unwrap_or_else(std::env::temp_dir)
-            .join("drive-deck/open")
+            .join("drive-deck")
+    }
+
+    /// Copias para abrir archivos (se vacía al arrancar).
+    pub fn open_cache_dir() -> PathBuf {
+        Self::cache_dir().join("open")
     }
 
     /// Carpeta de descargas del usuario.

@@ -10,8 +10,11 @@ Rust y construido sobre el **CLI oficial** de Proton Drive.
 
 | Función | Cómo |
 | --- | --- |
-| Explorar Mis archivos, Equipos, Compartido conmigo, Fotos y Papelera | Barra lateral + lista con reciclado de filas |
-| Subir archivos y carpetas | Botón, `Ctrl+U` o **arrastrar y soltar** desde el gestor de archivos |
+| Explorar Mis archivos, Dispositivos, Fotos, Compartido, Compartido conmigo y Papelera | Barra lateral + tabla Nombre · Modificado · Tamaño, ordenable con un clic |
+| Subir archivos y carpetas | Botón **Nuevo**, `Ctrl+U` o **arrastrar y soltar** desde el gestor de archivos |
+| Subir archivos **protegidos** (de root u otros usuarios) | La app lo detecta y pide la contraseña del equipo con la ventana del sistema (polkit); también «Subir desde una ruta protegida…» |
+| Panel de transferencias | En curso, hechas o con error; **Compartir** al terminar una subida |
+| Espacio usado | En la barra lateral («Mis archivos ocupan …») |
 | Repetidos al subir | Pregunta: nueva versión (no se pierde nada), conservar ambos u omitir |
 | Descargar | Elige carpeta; nunca pisa archivos locales (renombra) |
 | Abrir | Doble clic: descarga temporal y abre con la app predeterminada |
@@ -30,6 +33,12 @@ Rust y construido sobre el **CLI oficial** de Proton Drive.
   forma atómica en `~/.local/share/drive-deck/bin`, sin sudo.
 - **Sin shell.** Cada operación ejecuta el CLI con argumentos separados, nunca con una
   línea de comandos interpretada. Los nombres se validan antes de llegar al motor.
+- **Archivos protegidos sin ejecutar la app como root.** Un ayudante mínimo
+  (`/usr/libexec/drive-deck/drive-deck-read-helper`, sin dependencias) se lanza con `pkexec`
+  bajo la acción polkit `io.github.hades0413.DriveDeck.read-protected` y **solo lee**:
+  valida las rutas (absolutas, sin `..`, sin comodines ni opciones) y entrega un flujo `tar`
+  por stdout. La app lo extrae como tu usuario en una carpeta privada (0700), sube desde ahí
+  y la borra siempre, también si hay error.
 - **Contraseñas de enlace.** No se ofrecen: el CLI solo las admite como argumento,
   visible para otros procesos del equipo.
 - `unsafe_code = "forbid"` en todo el workspace.
@@ -45,15 +54,18 @@ crates/
 │   ├── listing, cache         Orden natural, filtro sin tildes, caché LRU de carpetas
 │   └── format                 Tamaños y fechas en español
 ├── deck-cli    Adaptador: implementa los puertos con `proton-drive … --json`
-│   ├── runner                 Procesos sin shell, tiempo máximo, dos colas (rápidas / transferencias)
+│   ├── session                Shell interactivo del CLI siempre abierto para lo rápido (se cierra tras 2 min sin uso)
+│   ├── runner                 Procesos sin shell, tiempo máximo (transferencias, cuenta y respaldo)
 │   ├── args                   Argumentos de cada operación (un solo sitio que cambiar)
 │   ├── json                   Formato JSON del CLI → dominio (tolerante a campos nuevos)
 │   ├── engine                 ProtonCli: los puertos
 │   └── installer              Descarga e instalación verificadas del CLI
+├── deck-helper Ayudante privilegiado de solo lectura (solo `std`, validación probada)
 └── deck-app    Binario `drive-deck` (relm4 + libadwaita)
     ├── services               Raíz de composición: único sitio que conoce ProtonCli
-    ├── presentation           Iconos y subtítulos (puro, probado)
-    └── ui/                    layout (estructura), window (orquesta), file_row,
+    ├── local                  Qué se puede leer y copia temporal de lo protegido (pkexec + tar)
+    ├── presentation           Iconos y columnas (puro, probado)
+    └── ui/                    layout (estructura), window (orquesta), file_row, transfers,
                                info_page y dialogs (componentes reutilizables)
 ```
 
@@ -69,13 +81,23 @@ Principios:
 
 ## Rendimiento
 
-- Un solo proceso GTK. El CLI se lanza por operación y termina; nada queda residente.
-- `GtkListView` recicla las filas: una carpeta con miles de archivos solo crea widgets
-  para lo visible.
-- Caché LRU de 48 carpetas: volver atrás es instantáneo. Solo se invalida lo que cambia.
-- Las respuestas de carpetas que ya no se ven se descartan (número de secuencia).
-- Medido con el CLI falso en 1040×700: unos 65 MB de RSS, de los que unos 17 MB son
-  memoria anónima. El binario de release pesa 2,7 MB (LTO, `strip`, `panic=abort`).
+Medido con la cuenta real (CLI 0.9.0):
+
+| Operación | Un proceso por operación (0.1) | Sesión abierta (0.2) |
+| --- | --- | --- |
+| Listar una carpeta | 2,2 – 4,4 s | ~0,5 s |
+| Abrir un archivo de 1,1 MB | ~8 s | sin el arranque de ~3 s, y al instante si ya se abrió en esta sesión |
+
+- **Sesión del CLI.** Cada `proton-drive` nuevo tarda ~3 s en arrancar (Node, sesión, claves).
+  Drive Deck mantiene abierto su shell interactivo para las operaciones rápidas. Se cierra
+  solo tras 2 minutos sin uso: mientras está abierto ocupa ~99 MB de RSS (40 MB propios) y
+  cerrado no ocupa nada.
+- Las subidas y descargas usan un proceso aparte: la navegación nunca espera a una transferencia.
+- `GtkListView` recicla filas; caché LRU de 48 carpetas; las respuestas viejas se descartan.
+- Memoria de la interfaz: ~17 MB propios sin aceleración gráfica. En un escritorio Wayland con
+  NVIDIA, el renderizador GL de GTK y el driver suben el total (medido: 251 MB de RSS y 98 MB
+  propios).
+- Binario de 2,7 MB (LTO, `strip`, `panic=abort`).
 
 ## Compilar
 
@@ -99,8 +121,9 @@ El CLI oficial (0.9.x) no ofrece todavía:
 - cuota de almacenamiento;
 - búsqueda global.
 
-Drive Deck las incorporará cuando el motor las exponga. Fotos y álbumes se listan en su
-sección; la gestión avanzada de álbumes llegará en próximas versiones.
+Por eso la barra del panel de transferencias se mueve sin porcentaje y el espacio usado no
+muestra el total del plan. Drive Deck lo incorporará cuando el motor lo exponga. Fotos y
+álbumes se listan en su sección; la gestión de álbumes llegará más adelante.
 
 ## Licencia
 

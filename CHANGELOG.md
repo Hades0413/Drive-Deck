@@ -3,6 +3,28 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y
 [versionado semántico](https://semver.org/lang/es/).
 
+## [0.2.0] - 2026-12-25
+
+### Añadido
+
+- Subida de archivos protegidos (de root u otros usuarios) desde la app: detecta lo que tu
+  usuario no puede leer, lo explica y pide la contraseña del equipo con la ventana del sistema.
+  Un ayudante de solo lectura (polkit + pkexec) entrega los archivos como flujo `tar`; la app
+  los sube desde una copia privada que siempre se borra. También «Subir desde una ruta
+  protegida…» para carpetas que el selector no puede abrir.
+- Botón «Nuevo» con menú (subir archivos o carpeta, carpeta nueva, ruta protegida).
+- Tabla con columnas Nombre · Modificado · Tamaño, ordenable al pulsar la cabecera.
+- Panel de transferencias con estado y botón «Compartir» al terminar una subida.
+- Sección «Compartido» (lo que compartes) y espacio usado en la barra lateral.
+
+### Cambiado
+
+- Mucho más rápida: las operaciones rápidas usan una sesión abierta del CLI en vez de un
+  proceso nuevo cada vez. Listar pasa de 2–4 s a ~0,5 s. La sesión se cierra sola tras 2 min
+  sin uso.
+- «Abrir» reutiliza el archivo si ya se descargó en esta sesión y no ha cambiado.
+- «Equipos» pasa a llamarse «Dispositivos», como en la web.
+
 ## [0.1.0] - 2026-12-25
 
 ### Añadido
@@ -23,4 +45,5 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y
 - CI (formato, clippy, pruebas, validación de archivos de escritorio) y release con `.deb`,
   SHA256SUMS y procedencia firmada.
 
+[0.2.0]: https://github.com/Hades0413/Drive-Deck/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Hades0413/Drive-Deck/releases/tag/v0.1.0

@@ -41,8 +41,10 @@ jobs:
         with: { save-if: false }
       - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with: { tool: cargo-deb }
-      - name: Compilar y empaquetar
-        run: cargo deb -p drive-deck --locked
+      - name: Compilar (app y ayudante) y empaquetar
+        run: |
+          cargo build --release --workspace --locked
+          cargo deb -p drive-deck --no-build
       - name: Reunir artefactos y sumas SHA-256
         run: |
           mkdir dist-release

@@ -3,6 +3,7 @@
 //! Capas: `deck-core` (dominio y puertos) ← `deck-cli` (adaptador del CLI
 //! oficial) ← este binario (interfaz). Solo `services` conoce el adaptador.
 
+mod local;
 mod presentation;
 mod services;
 mod ui;
@@ -17,8 +18,9 @@ fn main() {
         )
         .init();
 
-    // Archivos abiertos en sesiones anteriores: copias temporales, se borran.
+    // Copias temporales de sesiones anteriores (abrir y subidas protegidas).
     let _ = std::fs::remove_dir_all(services::Services::open_cache_dir());
+    let _ = std::fs::remove_dir_all(local::staging_base());
 
     let app = relm4::RelmApp::new(APP_ID);
     relm4::set_global_css(include_str!("ui/style.css"));
