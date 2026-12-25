@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7c5cff"/>
+      <stop offset="1" stop-color="#3b2a9e"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e6e1ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <!-- tarjetas apiladas: el «deck» -->
+  <rect x="30" y="30" width="68" height="50" rx="9" fill="#ffffff" opacity="0.25"/>
+  <rect x="25" y="38" width="78" height="56" rx="10" fill="#ffffff" opacity="0.45"/>
+  <!-- carpeta -->
+  <path d="M22 52a8 8 0 0 1 8-8h18l7 7h43a8 8 0 0 1 8 8v35a8 8 0 0 1-8 8H30a8 8 0 0 1-8-8z" fill="url(#card)"/>
+  <!-- flecha de sincronización -->
+  <path d="M64 63v24m0-24-9 9m9-9 9 9" stroke="#5b43d6" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

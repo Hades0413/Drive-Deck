@@ -1,0 +1,1184 @@
+//! Ventana principal: recibe mensajes, lanza casos de uso y refleja el estado.
+//! No sabe cómo se habla con Proton Drive (eso es `DriveService`) ni cómo se
+//! construyen los widgets (eso es `layout`).
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use deck_cli::{CliInstaller, CliRelease};
+use deck_core::listing::{self, Query, SortKey, SortOrder};
+use deck_core::{
+    Action, ConflictPolicy, DriveError, DriveResult, DriveService, ListingCache, Node, Outcome,
+    Refresh, RemotePath, Section, format,
+};
+use relm4::adw::{self, prelude::*};
+use relm4::gtk::{self, gdk, gio, glib};
+use relm4::typed_view::list::TypedListView;
+use relm4::{Component, ComponentParts, ComponentSender};
+
+use super::dialogs;
+use super::file_row::FileItem;
+use super::layout::{Layout, page};
+use crate::services::Services;
+
+const CACHE_FOLDERS: usize = 48;
+const REPO_URL: &str = "https://github.com/Hades0413/Drive-Deck";
+
+/// En qué punto está la app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stage {
+    NeedsEngine,
+    Installing,
+    Checking,
+    SignedOut,
+    SigningIn { url: Option<String> },
+    Failed(String),
+    Browsing,
+}
+
+#[derive(Debug, Clone)]
+pub enum Msg {
+    StatusAction,
+    InstallEngine,
+    SignIn,
+    SignOut,
+    OpenSection(Section),
+    Up,
+    Reload,
+    Activate(u32),
+    SelectionChanged,
+    SearchChanged(String),
+    SortChanged(u32),
+    NewFolder,
+    PickUpload { folders: bool },
+    Upload(Vec<PathBuf>),
+    OpenSelected,
+    DownloadSelected,
+    LinkSelected,
+    CutSelected,
+    CancelCut,
+    Paste,
+    RenameSelected,
+    TrashSelected,
+    RestoreSelected,
+    DeleteSelected,
+    EmptyTrash,
+    Run(Action),
+    CheckEngine { manual: bool },
+    About,
+}
+
+#[derive(Debug)]
+pub enum Cmd {
+    InstallProgress(u64, Option<u64>),
+    Installed(DriveResult<(PathBuf, String)>),
+    Session(DriveResult<bool>),
+    SignInUrl(String),
+    SignInDone(DriveResult<()>),
+    SignedOut(DriveResult<()>),
+    Listed {
+        seq: u64,
+        path: RemotePath,
+        result: DriveResult<Vec<Node>>,
+    },
+    Done {
+        id: u64,
+        result: DriveResult<Outcome>,
+    },
+    Opened {
+        id: u64,
+        result: DriveResult<PathBuf>,
+    },
+    EngineUpdate {
+        manual: bool,
+        result: DriveResult<Option<CliRelease>>,
+    },
+}
+
+pub struct App {
+    window: adw::ApplicationWindow,
+    services: Services,
+    drive: Option<Arc<dyn DriveService>>,
+    engine_path: Option<PathBuf>,
+    stage: Stage,
+    location: RemotePath,
+    cache: ListingCache,
+    /// Número de la última petición de listado: descarta respuestas viejas.
+    seq: u64,
+    loading: bool,
+    query: Rc<RefCell<Query>>,
+    sort: SortOrder,
+    /// Elementos «cortados» a la espera de pegarlos en otra carpeta.
+    cut: Vec<RemotePath>,
+    running: Vec<(u64, String)>,
+    next_id: u64,
+}
+
+pub struct Widgets {
+    ui: Layout,
+    list: TypedListView<FileItem, gtk::MultiSelection>,
+}
+
+impl Component for App {
+    type Init = Services;
+    type Input = Msg;
+    type Output = ();
+    type CommandOutput = Cmd;
+    type Root = adw::ApplicationWindow;
+    type Widgets = Widgets;
+
+    fn init_root() -> Self::Root {
+        adw::ApplicationWindow::builder()
+            .title("Drive Deck")
+            .default_width(1040)
+            .default_height(700)
+            .width_request(360)
+            .height_request(420)
+            .build()
+    }
+
+    fn init(
+        services: Services,
+        window: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        let ui = Layout::build(&window);
+        window.set_content(Some(&ui.toasts));
+
+        let query = Rc::new(RefCell::new(Query::default()));
+        let mut list: TypedListView<FileItem, gtk::MultiSelection> = TypedListView::new();
+        {
+            let query = Rc::clone(&query);
+            list.add_filter(move |item: &FileItem| query.borrow().matches(&item.node));
+        }
+        list.view.add_css_class("file-list");
+        list.view.set_enable_rubberband(true);
+        ui.list_scroller.set_child(Some(&list.view));
+
+        connect(&window, &ui, &list, &sender);
+
+        let (drive, engine_path) = match services.connect() {
+            Some((d, p)) => (Some(d), Some(p)),
+            None => (None, None),
+        };
+        let mut model = App {
+            window: window.clone(),
+            services,
+            drive,
+            engine_path,
+            stage: Stage::NeedsEngine,
+            location: RemotePath::root(Section::MyFiles),
+            cache: ListingCache::new(CACHE_FOLDERS),
+            seq: 0,
+            loading: false,
+            query,
+            sort: SortOrder::default(),
+            cut: Vec::new(),
+            running: Vec::new(),
+            next_id: 0,
+        };
+        model.check_session(&sender);
+        let mut widgets = Widgets { ui, list };
+        model.render(&mut widgets);
+        ComponentParts { model, widgets }
+    }
+
+    fn update_with_view(
+        &mut self,
+        w: &mut Self::Widgets,
+        msg: Msg,
+        sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
+        match msg {
+            Msg::StatusAction => match self.stage {
+                Stage::NeedsEngine => sender.input(Msg::InstallEngine),
+                Stage::SignedOut => sender.input(Msg::SignIn),
+                Stage::Failed(_) => self.check_session(&sender),
+                _ => {}
+            },
+            Msg::InstallEngine => self.install_engine(&sender),
+            Msg::SignIn => self.sign_in(&sender),
+            Msg::SignOut => self.sign_out(&sender),
+            Msg::OpenSection(section) => {
+                w.ui.split.set_show_content(true);
+                self.navigate(w, &sender, RemotePath::root(section), false);
+            }
+            Msg::Up => {
+                if let Some(parent) = self.location.parent() {
+                    self.navigate(w, &sender, parent, false);
+                }
+            }
+            Msg::Reload => {
+                let here = self.location.clone();
+                self.navigate(w, &sender, here, true);
+            }
+            Msg::Activate(pos) => {
+                if let Some(item) = w.list.get_visible(pos).map(|i| i.borrow().clone()) {
+                    if item.node.kind.is_container() {
+                        self.navigate(w, &sender, item.path, false);
+                    } else {
+                        self.open(&sender, &item);
+                    }
+                }
+            }
+            Msg::SelectionChanged => {}
+            Msg::SearchChanged(text) => {
+                *self.query.borrow_mut() = Query::new(&text);
+                w.list.notify_filter_changed(0);
+            }
+            Msg::SortChanged(i) => {
+                self.sort.key = match i {
+                    1 => SortKey::Size,
+                    2 => SortKey::Modified,
+                    _ => SortKey::Name,
+                };
+                // Tamaño y fecha: lo más grande / reciente primero.
+                self.sort.ascending = self.sort.key == SortKey::Name;
+                if let Some(nodes) = self.cache.get(&self.location) {
+                    self.fill(w, &nodes);
+                }
+            }
+            Msg::NewFolder => {
+                let (parent, sender) = (self.location.clone(), sender.clone());
+                let window = self.window.clone();
+                relm4::spawn_local(async move {
+                    if let Some(name) =
+                        dialogs::ask_name(&window, "Nueva carpeta", "Crear", "").await
+                    {
+                        sender.input(Msg::Run(Action::CreateFolder { parent, name }));
+                    }
+                });
+            }
+            Msg::PickUpload { folders } => {
+                let (window, sender) = (self.window.clone(), sender.clone());
+                relm4::spawn_local(async move {
+                    let files = dialogs::pick_files(window.upcast_ref(), folders).await;
+                    if !files.is_empty() {
+                        sender.input(Msg::Upload(files));
+                    }
+                });
+            }
+            Msg::Upload(files) => self.upload(w, &sender, files),
+            Msg::OpenSelected => {
+                if let [item] = selected(w).as_slice() {
+                    self.open(&sender, item);
+                }
+            }
+            Msg::DownloadSelected => {
+                let items: Vec<RemotePath> = selected(w).into_iter().map(|i| i.path).collect();
+                if items.is_empty() {
+                    return;
+                }
+                let (window, sender) = (self.window.clone(), sender.clone());
+                relm4::spawn_local(async move {
+                    if let Some(dir) =
+                        dialogs::pick_folder(window.upcast_ref(), &Services::downloads_dir()).await
+                    {
+                        // Sin pisar archivos locales: si ya existe, se guarda con otro nombre.
+                        sender.input(Msg::Run(Action::Download {
+                            items,
+                            dir,
+                            policy: ConflictPolicy::Rename,
+                        }));
+                    }
+                });
+            }
+            Msg::LinkSelected => {
+                if let [item] = selected(w).as_slice() {
+                    self.link(&sender, item);
+                }
+            }
+            Msg::CutSelected => {
+                self.cut = selected(w).into_iter().map(|i| i.path).collect();
+                w.list.selection_model.unselect_all();
+            }
+            Msg::CancelCut => self.cut.clear(),
+            Msg::Paste => self.paste(&sender),
+            Msg::RenameSelected => {
+                if let [item] = selected(w).as_slice() {
+                    let (path, initial) = (item.path.clone(), item.node.display_name().to_owned());
+                    let (window, sender) = (self.window.clone(), sender.clone());
+                    relm4::spawn_local(async move {
+                        if let Some(new_name) =
+                            dialogs::ask_name(&window, "Cambiar nombre", "Cambiar", &initial).await
+                        {
+                            sender.input(Msg::Run(Action::Rename { path, new_name }));
+                        }
+                    });
+                }
+            }
+            Msg::TrashSelected => {
+                let items: Vec<RemotePath> = selected(w).into_iter().map(|i| i.path).collect();
+                if !items.is_empty() && !self.location.section().is_trash() {
+                    self.run(&sender, Action::Trash(items));
+                }
+            }
+            Msg::RestoreSelected => {
+                let items: Vec<RemotePath> = selected(w).into_iter().map(|i| i.path).collect();
+                if !items.is_empty() {
+                    self.run(&sender, Action::Restore(items));
+                }
+            }
+            Msg::DeleteSelected => {
+                let items: Vec<RemotePath> = selected(w).into_iter().map(|i| i.path).collect();
+                if items.is_empty() || !self.location.section().is_trash() {
+                    return;
+                }
+                let body = format!(
+                    "{} se borrará{} de Proton Drive y no se podrá{} recuperar.",
+                    plural(
+                        items.len(),
+                        "El elemento",
+                        &format!("Los {} elementos", items.len())
+                    ),
+                    if items.len() == 1 { "" } else { "n" },
+                    if items.len() == 1 { "" } else { "n" },
+                );
+                self.confirm_then(
+                    &sender,
+                    "¿Borrar para siempre?",
+                    body,
+                    "Borrar",
+                    Action::DeleteForever(items),
+                );
+            }
+            Msg::EmptyTrash => self.confirm_then(
+                &sender,
+                "¿Vaciar la papelera?",
+                "Todo lo que hay en la papelera se borrará para siempre.".into(),
+                "Vaciar",
+                Action::EmptyTrash,
+            ),
+            Msg::Run(action) => self.run(&sender, action),
+            Msg::CheckEngine { manual } => self.check_engine(&sender, manual),
+            Msg::About => self.about(),
+        }
+        self.render(w);
+    }
+
+    fn update_cmd_with_view(
+        &mut self,
+        w: &mut Self::Widgets,
+        cmd: Cmd,
+        sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
+        match cmd {
+            Cmd::InstallProgress(done, total) => {
+                let p = &w.ui.status_progress;
+                match total {
+                    Some(t) if t > 0 => {
+                        p.set_fraction(done as f64 / t as f64);
+                        p.set_text(Some(&format!(
+                            "{} de {}",
+                            format::size(done),
+                            format::size(t)
+                        )));
+                    }
+                    _ => {
+                        p.pulse();
+                        p.set_text(Some(&format::size(done)));
+                    }
+                }
+            }
+            Cmd::Installed(result) => match result {
+                Ok((path, version)) => {
+                    self.drive = Some(Services::engine(&path));
+                    self.engine_path = Some(path);
+                    self.finish_running(u64::MAX);
+                    self.toast(&format!(
+                        "Motor de Proton Drive {version} instalado y verificado"
+                    ));
+                    if self.stage != Stage::Browsing {
+                        self.check_session(&sender);
+                    }
+                }
+                Err(e) => {
+                    self.finish_running(u64::MAX);
+                    if self.stage == Stage::Installing {
+                        self.stage = Stage::NeedsEngine;
+                    }
+                    self.error_toast(&e);
+                }
+            },
+            Cmd::Session(result) => match result {
+                Ok(true) => {
+                    self.stage = Stage::Browsing;
+                    let here = self.location.clone();
+                    self.navigate(w, &sender, here, true);
+                    sender.input(Msg::CheckEngine { manual: false });
+                }
+                Ok(false) => self.stage = Stage::SignedOut,
+                Err(DriveError::EngineMissing) => self.stage = Stage::NeedsEngine,
+                Err(e) => self.stage = Stage::Failed(e.to_string()),
+            },
+            Cmd::SignInUrl(url) => {
+                if url.starts_with("https://") {
+                    self.stage = Stage::SigningIn { url: Some(url) };
+                }
+            }
+            Cmd::SignInDone(result) => match result {
+                Ok(()) => self.check_session(&sender),
+                Err(e) => {
+                    self.stage = Stage::SignedOut;
+                    self.error_toast(&e);
+                }
+            },
+            Cmd::SignedOut(result) => {
+                if let Err(e) = result {
+                    self.error_toast(&e);
+                }
+                self.cache.clear();
+                self.cut.clear();
+                w.list.clear();
+                self.stage = Stage::SignedOut;
+            }
+            Cmd::Listed { seq, path, result } => {
+                if seq != self.seq {
+                    return; // respuesta de una carpeta que ya no se está viendo
+                }
+                self.loading = false;
+                match result {
+                    Ok(mut nodes) => {
+                        listing::sort(&mut nodes, self.sort);
+                        let nodes: Arc<[Node]> = nodes.into();
+                        self.cache.put(path, Arc::clone(&nodes));
+                        self.fill(w, &nodes);
+                    }
+                    Err(e) => self.handle_error(&e),
+                }
+            }
+            Cmd::Done { id, result } => {
+                self.finish_running(id);
+                match result {
+                    Ok(outcome) => self.apply(w, &sender, outcome),
+                    Err(e) => self.handle_error(&e),
+                }
+            }
+            Cmd::Opened { id, result } => {
+                self.finish_running(id);
+                match result {
+                    Ok(path) => {
+                        let file = gio::File::for_path(&path);
+                        gtk::FileLauncher::new(Some(&file)).launch(
+                            Some(&self.window),
+                            gio::Cancellable::NONE,
+                            |r| {
+                                if let Err(e) = r {
+                                    tracing::warn!("no se pudo abrir: {e}");
+                                }
+                            },
+                        );
+                    }
+                    Err(e) => self.handle_error(&e),
+                }
+            }
+            Cmd::EngineUpdate { manual, result } => match result {
+                Ok(Some(release)) => {
+                    let toast = adw::Toast::builder()
+                        .title(format!(
+                            "Hay una versión nueva del motor: {}",
+                            release.version
+                        ))
+                        .button_label("Actualizar")
+                        .timeout(0)
+                        .build();
+                    let sender = sender.clone();
+                    toast.connect_button_clicked(move |_| sender.input(Msg::InstallEngine));
+                    w.ui.toasts.add_toast(toast);
+                }
+                Ok(None) if manual => self.toast("El motor está al día"),
+                Ok(None) => {}
+                Err(e) if manual => self.error_toast(&e),
+                Err(e) => tracing::info!("comprobación del motor: {e}"),
+            },
+        }
+        self.render(w);
+    }
+}
+
+// --- Casos de uso -------------------------------------------------------------
+
+impl App {
+    fn drive(&self) -> Option<Arc<dyn DriveService>> {
+        self.drive.clone()
+    }
+
+    fn check_session(&mut self, sender: &ComponentSender<Self>) {
+        let Some(drive) = self.drive() else {
+            self.stage = Stage::NeedsEngine;
+            return;
+        };
+        self.stage = Stage::Checking;
+        sender.oneshot_command(async move { Cmd::Session(drive.is_signed_in().await) });
+    }
+
+    fn install_engine(&mut self, sender: &ComponentSender<Self>) {
+        if self.running.iter().any(|(id, _)| *id == u64::MAX) {
+            return; // ya se está instalando
+        }
+        if self.stage == Stage::NeedsEngine {
+            self.stage = Stage::Installing;
+        }
+        self.running.push((u64::MAX, "Instalando el motor…".into()));
+        let installer = self.services.installer.clone();
+        sender.command(move |out, _shutdown| async move {
+            let result = async {
+                let release = installer.latest().await?;
+                let progress_out = out.clone();
+                let path = installer
+                    .install(&release, move |done, total| {
+                        let _ = progress_out.send(Cmd::InstallProgress(done, total));
+                    })
+                    .await?;
+                Ok((path, release.version))
+            }
+            .await;
+            let _ = out.send(Cmd::Installed(result));
+        });
+    }
+
+    fn check_engine(&self, sender: &ComponentSender<Self>, manual: bool) {
+        let (Some(path), installer) = (self.engine_path.clone(), self.services.installer.clone())
+        else {
+            return;
+        };
+        sender.oneshot_command(async move {
+            let result = async {
+                let latest = installer.latest().await?;
+                let current = CliInstaller::installed_version(&path)
+                    .await
+                    .unwrap_or_default();
+                Ok(deck_cli::installer::is_newer(&latest.version, &current).then_some(latest))
+            }
+            .await;
+            Cmd::EngineUpdate { manual, result }
+        });
+    }
+
+    fn sign_in(&mut self, sender: &ComponentSender<Self>) {
+        let Some(drive) = self.drive() else { return };
+        self.stage = Stage::SigningIn { url: None };
+        sender.command(move |out, _shutdown| async move {
+            let url_out = out.clone();
+            let result = drive
+                .sign_in(Box::new(move |url| {
+                    let _ = url_out.send(Cmd::SignInUrl(url));
+                }))
+                .await;
+            let _ = out.send(Cmd::SignInDone(result));
+        });
+    }
+
+    fn sign_out(&self, sender: &ComponentSender<Self>) {
+        let Some(drive) = self.drive() else { return };
+        let (window, sender) = (self.window.clone(), sender.clone());
+        relm4::spawn_local(async move {
+            let ok = dialogs::confirm(
+                &window,
+                "¿Cerrar sesión?",
+                "Se borrarán las credenciales y la caché de este equipo.",
+                "Cerrar sesión",
+                true,
+            )
+            .await;
+            if ok {
+                sender.oneshot_command(async move { Cmd::SignedOut(drive.sign_out().await) });
+            }
+        });
+    }
+
+    /// Va a una carpeta: con caché, al instante; sin ella (o `force`), la pide.
+    fn navigate(
+        &mut self,
+        w: &mut Widgets,
+        sender: &ComponentSender<Self>,
+        path: RemotePath,
+        force: bool,
+    ) {
+        let changed = path != self.location;
+        self.location = path;
+        if changed {
+            w.ui.search_entry.set_text("");
+            select_section(&w.ui, self.location.section());
+        }
+        if !force && let Some(nodes) = self.cache.get(&self.location) {
+            self.loading = false;
+            self.seq += 1;
+            self.fill(w, &nodes);
+            return;
+        }
+        let Some(drive) = self.drive() else { return };
+        if changed {
+            w.list.clear();
+        }
+        self.loading = true;
+        self.seq += 1;
+        let (seq, path) = (self.seq, self.location.clone());
+        sender.oneshot_command(async move {
+            let result = drive.list(&path).await;
+            Cmd::Listed { seq, path, result }
+        });
+    }
+
+    fn fill(&self, w: &mut Widgets, nodes: &[Node]) {
+        let mut sorted = nodes.to_vec();
+        listing::sort(&mut sorted, self.sort);
+        let here = &self.location;
+        w.list.clear();
+        w.list
+            .extend_from_iter(sorted.into_iter().filter_map(|node| {
+                let path = here
+                    .child(node.path_segment())
+                    .or_else(|_| here.child(&node.uid))
+                    .ok()?;
+                Some(FileItem { node, path })
+            }));
+    }
+
+    /// Lanza una acción en segundo plano y la anota en «en curso».
+    fn run(&mut self, sender: &ComponentSender<Self>, action: Action) {
+        let Some(drive) = self.drive() else { return };
+        let id = self.track(action.progress_label());
+        sender.oneshot_command(async move {
+            Cmd::Done {
+                id,
+                result: action.execute(drive.as_ref()).await,
+            }
+        });
+    }
+
+    fn confirm_then(
+        &self,
+        sender: &ComponentSender<Self>,
+        heading: &'static str,
+        body: String,
+        label: &'static str,
+        action: Action,
+    ) {
+        let (window, sender) = (self.window.clone(), sender.clone());
+        relm4::spawn_local(async move {
+            if dialogs::confirm(&window, heading, &body, label, true).await {
+                sender.input(Msg::Run(action));
+            }
+        });
+    }
+
+    fn upload(&mut self, w: &Widgets, sender: &ComponentSender<Self>, files: Vec<PathBuf>) {
+        if self.stage != Stage::Browsing {
+            return;
+        }
+        let parent = self.location.clone();
+        if !parent.section().accepts_uploads() {
+            self.toast(&format!(
+                "No se puede subir a «{}»",
+                parent.section().label()
+            ));
+            return;
+        }
+        let existing: std::collections::HashSet<String> = w
+            .list
+            .iter()
+            .filter_map(|i| i.borrow().node.name.clone())
+            .collect();
+        let clashes = files
+            .iter()
+            .filter(|f| {
+                f.file_name()
+                    .is_some_and(|n| existing.contains(&*n.to_string_lossy()))
+            })
+            .count();
+        if clashes == 0 {
+            self.run(
+                sender,
+                Action::Upload {
+                    files,
+                    parent,
+                    policy: ConflictPolicy::Skip,
+                },
+            );
+            return;
+        }
+        let (window, sender) = (self.window.clone(), sender.clone());
+        relm4::spawn_local(async move {
+            if let Some(policy) = dialogs::choose_conflict(&window, clashes).await {
+                sender.input(Msg::Run(Action::Upload {
+                    files,
+                    parent,
+                    policy,
+                }));
+            }
+        });
+    }
+
+    fn paste(&mut self, sender: &ComponentSender<Self>) {
+        let target = self.location.clone();
+        if !target.section().accepts_uploads() {
+            self.toast("Abre la carpeta de destino en «Mis archivos» o «Equipos»");
+            return;
+        }
+        if self
+            .cut
+            .iter()
+            .all(|p| p.parent().as_ref() == Some(&target))
+        {
+            self.toast("Ya están en esta carpeta");
+            return;
+        }
+        if self
+            .cut
+            .iter()
+            .any(|p| target.segments().starts_with(p.segments()) && p.section() == target.section())
+        {
+            self.toast("No se puede mover una carpeta dentro de sí misma");
+            return;
+        }
+        let items = std::mem::take(&mut self.cut);
+        self.run(sender, Action::Move { items, target });
+    }
+
+    fn link(&self, sender: &ComponentSender<Self>, item: &FileItem) {
+        let path = item.path.clone();
+        if !item.node.shared_by_link {
+            sender.input(Msg::Run(Action::PublicLink(path)));
+            return;
+        }
+        let (window, sender) = (self.window.clone(), sender.clone());
+        relm4::spawn_local(async move {
+            let dialog = adw::AlertDialog::new(
+                Some("Enlace público"),
+                Some("Este elemento ya tiene un enlace público."),
+            );
+            dialog.add_responses(&[("remove", "Quitar enlace"), ("copy", "Copiar enlace")]);
+            dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+            dialog.set_response_appearance("copy", adw::ResponseAppearance::Suggested);
+            dialog.set_default_response(Some("copy"));
+            dialog.set_close_response("close");
+            match dialog.choose_future(Some(&window)).await.as_str() {
+                "copy" => sender.input(Msg::Run(Action::PublicLink(path))),
+                "remove" => sender.input(Msg::Run(Action::RemovePublicLink(path))),
+                _ => {}
+            }
+        });
+    }
+
+    /// Abre un archivo: lo descarga a la caché y lo abre con la app predeterminada.
+    fn open(&mut self, sender: &ComponentSender<Self>, item: &FileItem) {
+        let (Some(drive), Some(name)) = (self.drive(), item.node.name.clone()) else {
+            self.toast("Este archivo no se puede abrir (nombre no disponible)");
+            return;
+        };
+        let dir = Services::open_cache_dir().join(item.node.uid.replace(['/', '~'], "_"));
+        let path = item.path.clone();
+        let id = self.track(format!("Abriendo «{name}»…"));
+        sender.oneshot_command(async move {
+            let result = async {
+                tokio::fs::create_dir_all(&dir).await?;
+                let summary = drive
+                    .download(&[path], &dir, ConflictPolicy::Replace)
+                    .await?;
+                match summary.failures.first() {
+                    Some(f) => Err(DriveError::Engine(f.error.clone())),
+                    None => Ok(dir.join(&name)),
+                }
+            }
+            .await;
+            Cmd::Opened { id, result }
+        });
+    }
+
+    fn apply(&mut self, w: &mut Widgets, sender: &ComponentSender<Self>, outcome: Outcome) {
+        if let Some(text) = &outcome.clipboard {
+            self.window.clipboard().set_text(text);
+        }
+        let toast = adw::Toast::builder()
+            .title(glib::markup_escape_text(&outcome.message))
+            .timeout(if outcome.partial_failure { 0 } else { 4 })
+            .build();
+        if let Some(undo) = outcome.undo {
+            toast.set_button_label(Some("Deshacer"));
+            let sender = sender.clone();
+            toast.connect_button_clicked(move |_| sender.input(Msg::Run((*undo).clone())));
+        }
+        w.ui.toasts.add_toast(toast);
+        let stale = match outcome.refresh {
+            Refresh::Nothing => false,
+            Refresh::Everything => {
+                self.cache.clear();
+                true
+            }
+            Refresh::Folders(folders) => {
+                folders.iter().for_each(|f| self.cache.invalidate(f));
+                folders.contains(&self.location)
+            }
+        };
+        if stale {
+            let here = self.location.clone();
+            self.navigate(w, sender, here, true);
+        }
+    }
+
+    fn handle_error(&mut self, e: &DriveError) {
+        match e {
+            DriveError::AuthRequired => {
+                self.cache.clear();
+                self.stage = Stage::SignedOut;
+            }
+            DriveError::EngineMissing => {
+                self.drive = None;
+                self.stage = Stage::NeedsEngine;
+            }
+            _ => self.error_toast(e),
+        }
+    }
+
+    fn track(&mut self, label: String) -> u64 {
+        self.next_id += 1;
+        self.running.push((self.next_id, label));
+        self.next_id
+    }
+
+    fn finish_running(&mut self, id: u64) {
+        self.running.retain(|(i, _)| *i != id);
+    }
+
+    fn toast(&self, text: &str) {
+        if let Some(overlay) = self.window.content().and_downcast::<adw::ToastOverlay>() {
+            overlay.add_toast(adw::Toast::new(&glib::markup_escape_text(text)));
+        }
+    }
+
+    fn error_toast(&self, e: &DriveError) {
+        if let Some(overlay) = self.window.content().and_downcast::<adw::ToastOverlay>() {
+            let toast = adw::Toast::builder()
+                .title(glib::markup_escape_text(&format!("Error: {e}")))
+                .timeout(8)
+                .build();
+            overlay.add_toast(toast);
+        }
+    }
+
+    fn about(&self) {
+        adw::AboutDialog::builder()
+            .application_name("Drive Deck")
+            .application_icon(crate::APP_ID)
+            .version(env!("CARGO_PKG_VERSION"))
+            .developer_name("Hades0413")
+            .license_type(gtk::License::Gpl30)
+            .website(REPO_URL)
+            .issue_url(format!("{REPO_URL}/issues"))
+            .comments(
+                "Cliente de escritorio para Proton Drive construido sobre el CLI oficial.\n\
+                 Proyecto independiente: no está afiliado ni respaldado por Proton AG.",
+            )
+            .build()
+            .present(Some(&self.window));
+    }
+}
+
+// --- Presentación ------------------------------------------------------------
+
+impl App {
+    fn render(&self, w: &mut Widgets) {
+        let ui = &w.ui;
+        let browsing = self.stage == Stage::Browsing;
+        ui.stack.set_visible_child_name(if browsing {
+            page::BROWSER
+        } else {
+            page::STATUS
+        });
+        if !browsing {
+            self.render_status(ui);
+            return;
+        }
+
+        let section = self.location.section();
+        let title = self.location.name().unwrap_or(section.label());
+        ui.title.set_title(title);
+        ui.title.set_subtitle(
+            &self.location.breadcrumbs()[..self.location.segments().len()].join(" › "),
+        );
+        ui.content_page.set_title(title);
+        ui.back.set_sensitive(!self.location.is_root());
+        ui.new_folder.set_visible(section.accepts_uploads());
+        ui.upload.set_visible(section.accepts_uploads());
+
+        let empty = w.list.is_empty();
+        let filtered_empty = !empty && (0..w.list.len()).all(|i| w.list.get_visible(i).is_none());
+        let content = if self.loading && empty {
+            page::LOADING
+        } else if empty || filtered_empty {
+            page::EMPTY
+        } else {
+            page::LIST
+        };
+        ui.content.set_visible_child_name(content);
+        if content == page::EMPTY {
+            let (icon, title, text) = if filtered_empty {
+                (
+                    "system-search-symbolic",
+                    "Sin resultados",
+                    "Ningún nombre coincide con el filtro",
+                )
+            } else if section.is_trash() {
+                ("user-trash-symbolic", "La papelera está vacía", "")
+            } else if section.accepts_uploads() {
+                (
+                    "folder-symbolic",
+                    "Carpeta vacía",
+                    "Arrastra archivos aquí para subirlos",
+                )
+            } else {
+                (section.icon(), "No hay nada aquí", "")
+            };
+            ui.empty.set(icon, title, text);
+        }
+
+        ui.busy.set_visible(!self.running.is_empty());
+        ui.busy.set_spinning(!self.running.is_empty());
+        ui.busy_label.set_visible(!self.running.is_empty());
+        if let Some((_, label)) = self.running.last() {
+            let extra = self.running.len() - 1;
+            ui.busy_label.set_label(&if extra > 0 {
+                format!("{label} (+{extra})")
+            } else {
+                label.clone()
+            });
+        }
+
+        ui.paste_banner.set_revealed(!self.cut.is_empty());
+        if !self.cut.is_empty() {
+            ui.paste_banner.set_title(&format!(
+                "{} para mover · abre la carpeta de destino · Esc cancela",
+                plural(
+                    self.cut.len(),
+                    "1 elemento",
+                    &format!("{} elementos", self.cut.len())
+                )
+            ));
+        }
+        ui.trash_banner.set_revealed(section.is_trash() && !empty);
+        self.render_selection(ui, &selected(w));
+    }
+
+    fn render_selection(&self, ui: &Layout, sel: &[FileItem]) {
+        let n = sel.len();
+        let in_trash = self.location.section().is_trash();
+        let single_file = n == 1 && !sel[0].node.kind.is_container();
+        ui.action_bar.set_revealed(n > 0);
+        ui.selection_label
+            .set_label(&plural(n, "1 seleccionado", &format!("{n} seleccionados")));
+        ui.btn_restore.set_visible(in_trash);
+        ui.btn_delete.set_visible(in_trash);
+        ui.btn_open.set_visible(!in_trash && single_file);
+        ui.btn_download.set_visible(!in_trash);
+        ui.btn_link.set_visible(!in_trash && n == 1);
+        ui.btn_cut
+            .set_visible(!in_trash && self.location.section().accepts_uploads());
+        ui.btn_rename.set_visible(!in_trash && n == 1);
+        ui.btn_trash.set_visible(!in_trash);
+    }
+
+    fn render_status(&self, ui: &Layout) {
+        let (icon, title, text, button): (&str, &str, String, Option<&str>) = match &self.stage {
+            Stage::NeedsEngine => (
+                "folder-remote-symbolic",
+                "Bienvenido a Drive Deck",
+                "Drive Deck usa el CLI oficial de Proton Drive como motor. Se descarga de proton.me, \
+                 se comprueba su firma SHA-512 y se instala solo para tu usuario (sin sudo)."
+                    .into(),
+                Some("Instalar el motor"),
+            ),
+            Stage::Installing => ("folder-download-symbolic", "Instalando el motor…", "Descargando de proton.me y verificando.".into(), None),
+            Stage::Checking => ("content-loading-symbolic", "Conectando…", String::new(), None),
+            Stage::SignedOut => (
+                "system-lock-screen-symbolic",
+                "Inicia sesión en Proton Drive",
+                "Se abrirá tu navegador para iniciar sesión de forma segura. Drive Deck no ve tu \
+                 contraseña: la sesión la guarda el CLI oficial en el llavero del sistema."
+                    .into(),
+                Some("Iniciar sesión"),
+            ),
+            Stage::SigningIn { .. } => (
+                "web-browser-symbolic",
+                "Termina de iniciar sesión en el navegador",
+                "Cuando completes el inicio de sesión, Drive Deck se abrirá solo.".into(),
+                None,
+            ),
+            Stage::Failed(e) => ("network-offline-symbolic", "No se pudo conectar", e.clone(), Some("Reintentar")),
+            Stage::Browsing => unreachable!(),
+        };
+        ui.status.set(icon, title, &text);
+        ui.status_button.set_visible(button.is_some());
+        if let Some(label) = button {
+            ui.status_button.set_label(label);
+        }
+        ui.status_progress
+            .set_visible(self.stage == Stage::Installing);
+        match &self.stage {
+            Stage::SigningIn { url: Some(url) } => {
+                ui.status_link.set_uri(url);
+                ui.status_link.set_visible(true);
+            }
+            _ => ui.status_link.set_visible(false),
+        }
+    }
+}
+
+// --- Utilidades --------------------------------------------------------------
+
+fn selected(w: &Widgets) -> Vec<FileItem> {
+    let model = &w.list.selection_model;
+    (0..model.n_items())
+        .filter(|&i| model.is_selected(i))
+        .filter_map(|i| w.list.get_visible(i).map(|item| item.borrow().clone()))
+        .collect()
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        one.to_owned()
+    } else {
+        many.to_owned()
+    }
+}
+
+fn select_section(ui: &Layout, section: Section) {
+    let index = Section::ALL.iter().position(|s| *s == section).unwrap_or(0);
+    if let Some(row) = ui.sections.row_at_index(i32::try_from(index).unwrap_or(0)) {
+        ui.sections.select_row(Some(&row));
+    }
+}
+
+/// Conecta señales, acciones de ventana, atajos y arrastrar y soltar.
+fn connect(
+    window: &adw::ApplicationWindow,
+    ui: &Layout,
+    list: &TypedListView<FileItem, gtk::MultiSelection>,
+    sender: &ComponentSender<App>,
+) {
+    let on = |button: &gtk::Button, msg: Msg| {
+        let sender = sender.clone();
+        button.connect_clicked(move |_| sender.input(msg.clone()));
+    };
+    on(&ui.status_button, Msg::StatusAction);
+    on(&ui.back, Msg::Up);
+    on(&ui.new_folder, Msg::NewFolder);
+    on(&ui.btn_open, Msg::OpenSelected);
+    on(&ui.btn_download, Msg::DownloadSelected);
+    on(&ui.btn_link, Msg::LinkSelected);
+    on(&ui.btn_cut, Msg::CutSelected);
+    on(&ui.btn_rename, Msg::RenameSelected);
+    on(&ui.btn_trash, Msg::TrashSelected);
+    on(&ui.btn_restore, Msg::RestoreSelected);
+    on(&ui.btn_delete, Msg::DeleteSelected);
+
+    let s = sender.clone();
+    ui.paste_banner
+        .connect_button_clicked(move |_| s.input(Msg::Paste));
+    let s = sender.clone();
+    ui.trash_banner
+        .connect_button_clicked(move |_| s.input(Msg::EmptyTrash));
+    let s = sender.clone();
+    ui.sections.connect_row_activated(move |_, row| {
+        let index = usize::try_from(row.index()).unwrap_or(0);
+        s.input(Msg::OpenSection(
+            Section::ALL[index.min(Section::ALL.len() - 1)],
+        ));
+    });
+    select_section(ui, Section::MyFiles);
+    // Empezar a escribir con la lista enfocada abre el filtro.
+    ui.search_bar.set_key_capture_widget(Some(&list.view));
+    let s = sender.clone();
+    ui.search_entry
+        .connect_search_changed(move |e| s.input(Msg::SearchChanged(e.text().into())));
+    let s = sender.clone();
+    ui.sort
+        .connect_selected_notify(move |d| s.input(Msg::SortChanged(d.selected())));
+    let s = sender.clone();
+    list.view
+        .connect_activate(move |_, pos| s.input(Msg::Activate(pos)));
+    let s = sender.clone();
+    list.selection_model
+        .connect_selection_changed(move |_, _, _| s.input(Msg::SelectionChanged));
+
+    // Arrastrar archivos desde el gestor de archivos a la ventana = subir.
+    let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    let s = sender.clone();
+    drop.connect_drop(move |_, value, _, _| match value.get::<gdk::FileList>() {
+        Ok(files) => {
+            let paths: Vec<PathBuf> = files
+                .files()
+                .iter()
+                .filter_map(gio::prelude::FileExt::path)
+                .collect();
+            if !paths.is_empty() {
+                s.input(Msg::Upload(paths));
+            }
+            true
+        }
+        Err(_) => false,
+    });
+    ui.content.add_controller(drop);
+
+    // Acciones de ventana (menús) con su atajo global.
+    let global: [(&str, Msg, &[&str]); 13] = [
+        (
+            "upload-files",
+            Msg::PickUpload { folders: false },
+            &["<Control>u"],
+        ),
+        ("upload-folders", Msg::PickUpload { folders: true }, &[]),
+        ("reload", Msg::Reload, &["F5", "<Control>r"]),
+        ("check-engine", Msg::CheckEngine { manual: true }, &[]),
+        ("sign-out", Msg::SignOut, &[]),
+        ("about", Msg::About, &[]),
+        ("new-folder", Msg::NewFolder, &["<Control><Shift>n"]),
+        ("up", Msg::Up, &["<Alt>Up"]),
+        ("download", Msg::DownloadSelected, &["<Control>s"]),
+        ("rename", Msg::RenameSelected, &[]),
+        ("trash", Msg::TrashSelected, &[]),
+        ("cut", Msg::CutSelected, &[]),
+        ("paste", Msg::Paste, &[]),
+    ];
+    let app = relm4::main_application();
+    for (name, msg, accels) in global {
+        let action = gio::SimpleAction::new(name, None);
+        let s = sender.clone();
+        action.connect_activate(move |_, _| s.input(msg.clone()));
+        window.add_action(&action);
+        if !accels.is_empty() {
+            app.set_accels_for_action(&format!("win.{name}"), accels);
+        }
+    }
+    let cancel = gio::SimpleAction::new("cancel-cut", None);
+    let s = sender.clone();
+    cancel.connect_activate(move |_, _| s.input(Msg::CancelCut));
+    window.add_action(&cancel);
+    let search = ui.search_toggle.clone();
+    let find = gio::SimpleAction::new("find", None);
+    find.connect_activate(move |_, _| search.set_active(!search.is_active()));
+    window.add_action(&find);
+    app.set_accels_for_action("win.find", &["<Control>f"]);
+
+    // Atajos que solo valen con el foco en la lista: así Supr, Ctrl+X/V,
+    // Esc o Retroceso siguen funcionando con normalidad en los campos de texto.
+    let local = gtk::ShortcutController::new();
+    for (accel, action) in [
+        ("F2", "win.rename"),
+        ("Delete", "win.trash"),
+        ("<Control>x", "win.cut"),
+        ("<Control>v", "win.paste"),
+        ("Escape", "win.cancel-cut"),
+        ("BackSpace", "win.up"),
+    ] {
+        local.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string(accel),
+            Some(gtk::NamedAction::new(action)),
+        ));
+    }
+    list.view.add_controller(local);
+}

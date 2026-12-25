@@ -1,0 +1,10 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      gtk: { patterns: ["relm4*", "gtk4*", "libadwaita*", "glib*", "gio*"] }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }

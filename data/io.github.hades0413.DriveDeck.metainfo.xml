@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.hades0413.DriveDeck</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Drive Deck</name>
+  <summary>Cliente de escritorio para Proton Drive</summary>
+  <description>
+    <p>
+      Drive Deck es un cliente nativo GTK4 y libadwaita para Proton Drive construido sobre
+      el CLI oficial: explora tus carpetas, sube arrastrando, descarga, mueve, renombra,
+      comparte con enlace y gestiona la papelera. Proyecto independiente, no afiliado a Proton AG.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.hades0413.DriveDeck.desktop</launchable>
+  <developer id="io.github.hades0413">
+    <name>Hades0413</name>
+  </developer>
+  <url type="homepage">https://github.com/Hades0413/Drive-Deck</url>
+  <url type="bugtracker">https://github.com/Hades0413/Drive-Deck/issues</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-25"/>
+  </releases>
+</component>

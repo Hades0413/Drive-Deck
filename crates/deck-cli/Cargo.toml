@@ -1,0 +1,22 @@
+[package]
+name = "deck-cli"
+description = "Adaptador de Drive Deck sobre el CLI oficial de Proton Drive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+deck-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+directories.workspace = true
+
+[lints]
+workspace = true

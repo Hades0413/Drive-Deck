@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# CLI falso para pruebas e2e y capturas: imita la salida --json documentada
+# del CLI oficial con datos inventados. Nunca toca la red.
+set -euo pipefail
+args=("$@")
+cmd="${args[0]:-} ${args[1]:-}"
+node() { # uid nombre tipo tamaño fecha compartido
+  printf '{"uid":"vol~%s","name":{"ok":true,"value":"%s"},"type":"%s","mediaType":"%s","isShared":%s,"isSharedByUrl":%s,"creationTime":"%sT09:14:00.000Z","activeRevision":{"claimedSize":%s,"claimedModificationTime":"%sT17:40:12.000Z"}}' \
+    "$1" "$2" "$3" "$4" "$6" "$6" "$5" "$7" "$5"
+}
+case "$cmd" in
+  "version "*) echo "Proton Drive CLI cli-drive@0.9.0+fake";;
+  "filesystem info") echo '{"uid":"vol~root","name":{"ok":true,"value":"my-files"},"type":"folder"}';;
+  "filesystem list")
+    path="${args[2]}"
+    case "$path" in
+      /my-files) echo "[$(node a Proyectos folder '' 2026-12-20 true 0),$(node b Facturas folder '' 2026-11-02 false 0),$(node c 'Fotos viaje' folder '' 2026-10-11 false 0),$(node d 'Informe anual 2026.pdf' file application/pdf 2026-12-18 false 482133),$(node e 'presupuesto.xlsx' file application/vnd.ms-excel 2026-12-01 true 91230),$(node f 'demo.mp4' file video/mp4 2026-09-30 false 734003200),$(node g 'notas.md' file text/markdown 2026-12-22 false 2048),$(node h 'backup-dotfiles.tar.zst' file application/zstd 2026-12-24 false 15728640)]";;
+      /trash) echo "[$(node t 'borrador viejo.docx' file application/msword 2026-08-01 false 33000)]";;
+      *) echo "[]";;
+    esac;;
+  "filesystem upload"|"filesystem download") echo '{"transferredItems":1,"transferredBytes":2048,"skippedItems":0,"failedItems":0,"failures":[]}';;
+  "sharing set-url") echo '{"urlAccess":{"url":"https://drive.proton.me/urls/FAKE#k"}}';;
+  *) echo '[]';;
+esac

@@ -1,0 +1,43 @@
+[package]
+name = "drive-deck"
+description = "Cliente de escritorio GTK4 para Proton Drive, sobre el CLI oficial"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "drive-deck"
+path = "src/main.rs"
+
+[dependencies]
+deck-core.workspace = true
+deck-cli.workspace = true
+relm4.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.deb]
+name = "drive-deck"
+maintainer = "Hades0413"
+copyright = "2026, Hades0413"
+section = "net"
+priority = "optional"
+depends = "$auto"
+extended-description = """\
+Cliente nativo GTK4/libadwaita para Proton Drive construido sobre el CLI \
+oficial. El CLI se descarga de proton.me y se verifica con su SHA-512 al \
+primer arranque, solo para el usuario. Proyecto independiente, no afiliado \
+a Proton AG."""
+assets = [
+  ["target/release/drive-deck", "usr/bin/", "755"],
+  ["../../data/io.github.hades0413.DriveDeck.desktop", "usr/share/applications/", "644"],
+  ["../../data/io.github.hades0413.DriveDeck.metainfo.xml", "usr/share/metainfo/", "644"],
+  ["../../data/icons/hicolor/scalable/apps/io.github.hades0413.DriveDeck.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+  ["../../README.md", "usr/share/doc/drive-deck/", "644"],
+]

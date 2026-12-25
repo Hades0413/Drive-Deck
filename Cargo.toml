@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/deck-core", "crates/deck-cli", "crates/deck-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Hades0413/Drive-Deck"
+
+[workspace.dependencies]
+deck-core = { path = "crates/deck-core" }
+deck-cli = { path = "crates/deck-cli" }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.51", features = ["process", "sync", "time", "io-util", "fs", "macros", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+sha2 = "0.11"
+directories = "6"
+relm4 = { version = "0.11", default-features = false, features = ["macros", "libadwaita", "gnome_46"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+strip = true
+panic = "abort"
