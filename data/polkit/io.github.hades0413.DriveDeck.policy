@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Drive Deck</vendor>
+  <vendor_url>https://github.com/Hades0413/Drive-Deck</vendor_url>
+  <action id="io.github.hades0413.DriveDeck.read-protected">
+    <description>Read protected files to upload them to Proton Drive</description>
+    <description xml:lang="es">Leer archivos protegidos para subirlos a Proton Drive</description>
+    <message>Drive Deck needs your password to read the protected files you chose to upload. They are only read, never changed.</message>
+    <message xml:lang="es">Drive Deck necesita tu contraseña para leer los archivos protegidos que elegiste subir. Solo se leen; no se modifica nada.</message>
+    <icon_name>io.github.hades0413.DriveDeck</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/drive-deck/drive-deck-read-helper</annotate>
+  </action>
+</policyconfig>

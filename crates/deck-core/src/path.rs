@@ -7,17 +7,19 @@ use crate::error::{DriveError, DriveResult};
 pub enum Section {
     MyFiles,
     Devices,
-    SharedWithMe,
     Photos,
+    SharedByMe,
+    SharedWithMe,
     Trash,
 }
 
 impl Section {
-    pub const ALL: [Section; 5] = [
+    pub const ALL: [Section; 6] = [
         Self::MyFiles,
         Self::Devices,
-        Self::SharedWithMe,
         Self::Photos,
+        Self::SharedByMe,
+        Self::SharedWithMe,
         Self::Trash,
     ];
 
@@ -26,6 +28,7 @@ impl Section {
         match self {
             Self::MyFiles => "/my-files",
             Self::Devices => "/devices",
+            Self::SharedByMe => "/shared-by-me",
             Self::SharedWithMe => "/shared-with-me",
             Self::Photos => "/photos",
             Self::Trash => "/trash",
@@ -35,7 +38,8 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Self::MyFiles => "Mis archivos",
-            Self::Devices => "Equipos",
+            Self::Devices => "Dispositivos",
+            Self::SharedByMe => "Compartido",
             Self::SharedWithMe => "Compartido conmigo",
             Self::Photos => "Fotos",
             Self::Trash => "Papelera",
@@ -47,7 +51,8 @@ impl Section {
         match self {
             Self::MyFiles => "folder-symbolic",
             Self::Devices => "computer-symbolic",
-            Self::SharedWithMe => "folder-publicshare-symbolic",
+            Self::SharedByMe => "emblem-shared-symbolic",
+            Self::SharedWithMe => "system-users-symbolic",
             Self::Photos => "image-x-generic-symbolic",
             Self::Trash => "user-trash-symbolic",
         }
@@ -202,6 +207,7 @@ mod tests {
     fn section_capabilities() {
         assert!(Section::MyFiles.accepts_uploads());
         assert!(!Section::Trash.accepts_uploads());
-        assert_eq!(Section::ALL.len(), 5);
+        assert_eq!(Section::ALL.len(), 6);
+        assert!(!Section::SharedByMe.accepts_uploads());
     }
 }

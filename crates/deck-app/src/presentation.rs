@@ -32,29 +32,22 @@ pub fn icon_for(node: &Node) -> &'static str {
     }
 }
 
-/// Segunda línea de la fila: «471 KB · 2026-11-01 17:40».
-pub fn subtitle(node: &Node) -> String {
-    let mut parts = Vec::with_capacity(3);
-    if let Some(size) = node.size.filter(|_| !node.kind.is_container()) {
-        parts.push(format::size(size));
-    }
-    if let Some(date) = node
-        .trashed
+/// Columna «Modificado»: en la papelera, la fecha en que se borró.
+pub fn date_column(node: &Node) -> String {
+    node.trashed
         .as_deref()
         .or(node.modified.as_deref())
         .or(node.created.as_deref())
-    {
-        let prefix = if node.trashed.is_some() {
-            "En la papelera desde "
-        } else {
-            ""
-        };
-        parts.push(format!("{prefix}{}", format::short_date(date)));
+        .map(format::short_date)
+        .unwrap_or_default()
+}
+
+/// Columna «Tamaño»: las carpetas no lo indican (como en la web).
+pub fn size_column(node: &Node) -> String {
+    match node.size {
+        Some(size) if !node.kind.is_container() => format::size(size),
+        _ => "—".to_owned(),
     }
-    if node.kind.is_container() && parts.is_empty() {
-        parts.push("Carpeta".into());
-    }
-    parts.join(" · ")
 }
 
 #[cfg(test)]
@@ -90,16 +83,16 @@ mod tests {
     }
 
     #[test]
-    fn subtitles() {
+    fn columns() {
         let mut f = node("a", NodeKind::File);
         f.size = Some(482_133);
         f.modified = Some("2026-11-01T17:40:12.000Z".into());
-        assert_eq!(subtitle(&f), "471 KB · 2026-11-01 17:40");
-        f.trashed = Some("2026-12-01T10:00:00Z".into());
         assert_eq!(
-            subtitle(&f),
-            "471 KB · En la papelera desde 2026-12-01 10:00"
+            (date_column(&f), size_column(&f)),
+            ("2026-11-01 17:40".into(), "471 KB".into())
         );
-        assert_eq!(subtitle(&node("d", NodeKind::Folder)), "Carpeta");
+        f.trashed = Some("2026-12-01T10:00:00Z".into());
+        assert_eq!(date_column(&f), "2026-12-01 10:00");
+        assert_eq!(size_column(&node("d", NodeKind::Folder)), "—");
     }
 }

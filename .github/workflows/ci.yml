@@ -25,7 +25,7 @@ jobs:
       - name: Dependencias del sistema (GTK 4.14 + libadwaita 1.5)
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libgtk-4-dev libadwaita-1-dev libssl-dev desktop-file-utils appstream
+            build-essential pkg-config libgtk-4-dev libadwaita-1-dev libssl-dev desktop-file-utils appstream libxml2-utils
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with: { components: "rustfmt, clippy" }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -36,3 +36,29 @@ jobs:
         run: |
           desktop-file-validate data/io.github.hades0413.DriveDeck.desktop
           appstreamcli validate --no-net --explain data/io.github.hades0413.DriveDeck.metainfo.xml
+          xmllint --noout data/polkit/io.github.hades0413.DriveDeck.policy
+
+  deb:
+    name: Paquete .deb (prueba)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Dependencias del sistema
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libadwaita-1-dev libssl-dev
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        with: { tool: cargo-deb }
+      - name: Compilar y empaquetar
+        run: |
+          cargo build --release --workspace --locked
+          cargo deb -p drive-deck --no-build
+      - name: El paquete trae el ayudante y la política polkit
+        run: |
+          deb=$(ls target/debian/*.deb)
+          dpkg-deb -c "$deb" | tee contents.txt
+          grep -q './usr/libexec/drive-deck/drive-deck-read-helper' contents.txt
+          grep -q './usr/share/polkit-1/actions/io.github.hades0413.DriveDeck.policy' contents.txt
+          dpkg-deb -f "$deb" Depends

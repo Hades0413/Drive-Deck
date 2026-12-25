@@ -30,6 +30,9 @@ pub trait AuthService: Send + Sync {
 #[async_trait]
 pub trait Browser: Send + Sync {
     async fn list(&self, path: &RemotePath) -> DriveResult<Vec<Node>>;
+
+    /// Bytes que ocupa una carpeta (incluye lo que tiene en la papelera).
+    async fn folder_size(&self, path: &RemotePath) -> DriveResult<u64>;
 }
 
 /// Cambios sobre elementos remotos.
@@ -61,6 +64,17 @@ pub trait Transfers: Send + Sync {
         local_dir: &Path,
         policy: ConflictPolicy,
     ) -> DriveResult<TransferSummary>;
+
+    /// Descarga rápida de un archivo pequeño para abrirlo. Puede usar una
+    /// sesión ya abierta en vez de un proceso nuevo; por defecto, `download`.
+    async fn fetch(&self, item: &RemotePath, local_dir: &Path) -> DriveResult<TransferSummary> {
+        self.download(
+            std::slice::from_ref(item),
+            local_dir,
+            ConflictPolicy::Replace,
+        )
+        .await
+    }
 }
 
 /// Enlaces públicos.
