@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use crate::error::DriveResult;
 use crate::path::{RemotePath, Section};
 use crate::ports::DriveService;
+use crate::sharing::{LinkSettings, Role};
 use crate::transfer::{ConflictPolicy, TransferWatch};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +41,33 @@ pub enum Action {
     },
     PublicLink(RemotePath),
     RemovePublicLink(RemotePath),
+    Copy {
+        items: Vec<RemotePath>,
+        target: RemotePath,
+    },
+    /// Crea o reconfigura el enlace público y copia su dirección.
+    SetLink {
+        path: RemotePath,
+        settings: LinkSettings,
+    },
+    Invite {
+        path: RemotePath,
+        emails: Vec<String>,
+        role: Role,
+        message: Option<String>,
+    },
+    RemoveMember {
+        path: RemotePath,
+        email: String,
+    },
+    AcceptInvitation(String),
+    RejectInvitation(String),
+    CreateAlbum(String),
+    DeleteAlbum(RemotePath),
+    AddToAlbum {
+        album: RemotePath,
+        photos: Vec<RemotePath>,
+    },
 }
 
 /// Qué listados quedan desactualizados tras la acción.
@@ -123,6 +151,27 @@ impl Action {
             ),
             Self::PublicLink(_) => "Creando enlace…".into(),
             Self::RemovePublicLink(_) => "Quitando enlace…".into(),
+            Self::Copy { items, .. } => {
+                format!("Copiando {}…", count(items.len(), "elemento", "elementos"))
+            }
+            Self::SetLink { .. } => "Guardando el enlace…".into(),
+            Self::Invite { emails, .. } => {
+                format!(
+                    "Invitando a {}…",
+                    count(emails.len(), "persona", "personas")
+                )
+            }
+            Self::RemoveMember { .. } => "Quitando el acceso…".into(),
+            Self::AcceptInvitation(_) => "Aceptando la invitación…".into(),
+            Self::RejectInvitation(_) => "Rechazando la invitación…".into(),
+            Self::CreateAlbum(_) => "Creando el álbum…".into(),
+            Self::DeleteAlbum(_) => "Borrando el álbum…".into(),
+            Self::AddToAlbum { photos, .. } => {
+                format!(
+                    "Añadiendo {} al álbum…",
+                    count(photos.len(), "foto", "fotos")
+                )
+            }
         }
     }
 
@@ -256,6 +305,95 @@ impl Action {
                     Refresh::Folders(parents(&[path])),
                 ))
             }
+            Self::Copy { items, target } => {
+                drive.copy_to(&items, &target).await?;
+                Ok(Outcome::ok(
+                    format!(
+                        "{} copiado{}",
+                        count(items.len(), "elemento", "elementos"),
+                        if items.len() == 1 { "" } else { "s" }
+                    ),
+                    Refresh::Folders(vec![target]),
+                ))
+            }
+            Self::SetLink { path, settings } => {
+                settings.validate()?;
+                let link = drive.set_public_link(&path, &settings).await?;
+                Ok(Outcome {
+                    message: "Enlace guardado y copiado al portapapeles".into(),
+                    clipboard: Some(link.url),
+                    partial_failure: false,
+                    refresh: Refresh::Folders(parents(&[path])),
+                    undo: None,
+                })
+            }
+            Self::Invite {
+                path,
+                emails,
+                role,
+                message,
+            } => {
+                if emails.is_empty() || emails.iter().any(|e| !crate::sharing::is_email(e)) {
+                    return Err(crate::error::DriveError::Invalid(
+                        "revisa los correos: alguno no es válido".into(),
+                    ));
+                }
+                drive
+                    .invite(&path, &emails, role, message.as_deref())
+                    .await?;
+                let mut folders = parents(&[path]);
+                folders.push(RemotePath::root(Section::SharedByMe));
+                Ok(Outcome::ok(
+                    format!(
+                        "Invitación enviada a {}",
+                        count(emails.len(), "persona", "personas")
+                    ),
+                    Refresh::Folders(folders),
+                ))
+            }
+            Self::RemoveMember { path, email } => {
+                drive.remove_member(&path, &email).await?;
+                let mut folders = parents(&[path]);
+                folders.push(RemotePath::root(Section::SharedByMe));
+                Ok(Outcome::ok(
+                    format!("{email} ya no tiene acceso"),
+                    Refresh::Folders(folders),
+                ))
+            }
+            Self::AcceptInvitation(uid) => {
+                drive.accept_invitation(&uid).await?;
+                Ok(Outcome::ok("Invitación aceptada", Refresh::Everything))
+            }
+            Self::RejectInvitation(uid) => {
+                drive.reject_invitation(&uid).await?;
+                Ok(Outcome::ok("Invitación rechazada", Refresh::Nothing))
+            }
+            Self::CreateAlbum(name) => {
+                crate::path::validate_name(&name)?;
+                drive.create_album(name.trim()).await?;
+                Ok(Outcome::ok(
+                    format!("Álbum «{}» creado", name.trim()),
+                    Refresh::Folders(vec![RemotePath::root(Section::Albums)]),
+                ))
+            }
+            Self::DeleteAlbum(album) => {
+                drive.delete_album(&album).await?;
+                Ok(Outcome::ok(
+                    "Álbum borrado (las fotos siguen en Fotos)",
+                    Refresh::Folders(vec![RemotePath::root(Section::Albums)]),
+                ))
+            }
+            Self::AddToAlbum { album, photos } => {
+                drive.add_to_album(&album, &photos).await?;
+                Ok(Outcome::ok(
+                    format!(
+                        "{} añadida{} al álbum",
+                        count(photos.len(), "foto", "fotos"),
+                        if photos.len() == 1 { "" } else { "s" }
+                    ),
+                    Refresh::Folders(vec![album, RemotePath::root(Section::Albums)]),
+                ))
+            }
         }
     }
 }
@@ -271,7 +409,8 @@ pub(crate) mod tests {
     use crate::error::DriveError;
     use crate::node::Node;
     use crate::path::Section;
-    use crate::ports::{AuthService, Browser, Editor, Sharing, Transfers};
+    use crate::ports::{Albums, AuthService, Browser, Editor, Invitations, Sharing, Transfers};
+    use crate::sharing::{Invitation, PublicLink, ShareStatus};
     use crate::transfer::TransferSummary;
 
     /// Motor falso: registra las llamadas.
@@ -337,6 +476,10 @@ pub(crate) mod tests {
         async fn empty_trash(&self) -> DriveResult<()> {
             Ok(())
         }
+        async fn copy_to(&self, i: &[RemotePath], t: &RemotePath) -> DriveResult<()> {
+            self.log(format!("cp {} -> {}", i.len(), t.to_engine()));
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -368,12 +511,128 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl Sharing for FakeDrive {
+        async fn share_status(&self, _: &RemotePath) -> DriveResult<ShareStatus> {
+            Ok(ShareStatus::default())
+        }
         async fn public_link(&self, _: &RemotePath) -> DriveResult<String> {
             Ok("https://drive.proton.me/urls/X".into())
+        }
+        async fn set_public_link(
+            &self,
+            _: &RemotePath,
+            s: &LinkSettings,
+        ) -> DriveResult<PublicLink> {
+            self.log(format!("set-url {}", s.role.engine()));
+            Ok(PublicLink {
+                url: "https://drive.proton.me/urls/Y".into(),
+                role: s.role,
+                password: s.password.clone(),
+                expires: s.expires.clone(),
+                downloads: 0,
+            })
         }
         async fn remove_public_link(&self, _: &RemotePath) -> DriveResult<()> {
             Ok(())
         }
+        async fn invite(
+            &self,
+            _: &RemotePath,
+            e: &[String],
+            r: Role,
+            _: Option<&str>,
+        ) -> DriveResult<()> {
+            self.log(format!("invite {} {}", e.len(), r.engine()));
+            Ok(())
+        }
+        async fn remove_member(&self, _: &RemotePath, _: &str) -> DriveResult<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Invitations for FakeDrive {
+        async fn invitations(&self) -> DriveResult<Vec<Invitation>> {
+            Ok(vec![])
+        }
+        async fn accept_invitation(&self, _: &str) -> DriveResult<()> {
+            Ok(())
+        }
+        async fn reject_invitation(&self, _: &str) -> DriveResult<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl Albums for FakeDrive {
+        async fn create_album(&self, n: &str) -> DriveResult<()> {
+            self.log(format!("album {n}"));
+            Ok(())
+        }
+        async fn delete_album(&self, _: &RemotePath) -> DriveResult<()> {
+            Ok(())
+        }
+        async fn add_to_album(&self, _: &RemotePath, _: &[RemotePath]) -> DriveResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn sharing_and_organizing() {
+        let drive = FakeDrive::default();
+        let file = root().child("a.txt").unwrap();
+        let o = Action::SetLink {
+            path: file.clone(),
+            settings: LinkSettings {
+                role: Role::Editor,
+                password: Some(crate::sharing::Secret::new("larga-123")),
+                expires: Some("2027-01-10".into()),
+            },
+        }
+        .execute(&drive)
+        .await
+        .unwrap();
+        assert_eq!(
+            o.clipboard.as_deref(),
+            Some("https://drive.proton.me/urls/Y")
+        );
+        // Validación antes de llegar al motor.
+        let bad = Action::SetLink {
+            path: file.clone(),
+            settings: LinkSettings {
+                password: Some(crate::sharing::Secret::new("corta")),
+                ..Default::default()
+            },
+        }
+        .execute(&drive)
+        .await;
+        assert!(matches!(bad, Err(DriveError::Invalid(_))));
+        let bad = Action::Invite {
+            path: file.clone(),
+            emails: vec!["no-es-correo".into()],
+            role: Role::Viewer,
+            message: None,
+        }
+        .execute(&drive)
+        .await;
+        assert!(matches!(bad, Err(DriveError::Invalid(_))));
+        let o = Action::Copy {
+            items: vec![file],
+            target: root().child("Docs").unwrap(),
+        }
+        .execute(&drive)
+        .await
+        .unwrap();
+        assert_eq!(o.message, "1 elemento copiado");
+        let o = Action::CreateAlbum(" Viaje ".into())
+            .execute(&drive)
+            .await
+            .unwrap();
+        assert_eq!(o.message, "Álbum «Viaje» creado");
+        let calls = drive.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec!["set-url editor", "cp 1 -> /my-files/Docs", "album Viaje"]
+        );
     }
 
     fn root() -> RemotePath {

@@ -10,16 +10,18 @@ pub enum Section {
     MyFiles,
     Devices,
     Photos,
+    Albums,
     SharedByMe,
     SharedWithMe,
     Trash,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
         Self::MyFiles,
         Self::Devices,
         Self::Photos,
+        Self::Albums,
         Self::SharedByMe,
         Self::SharedWithMe,
         Self::Trash,
@@ -33,6 +35,7 @@ impl Section {
             Self::SharedByMe => "/shared-by-me",
             Self::SharedWithMe => "/shared-with-me",
             Self::Photos => "/photos",
+            Self::Albums => "/albums",
             Self::Trash => "/trash",
         }
     }
@@ -44,6 +47,7 @@ impl Section {
             Self::SharedByMe => "Compartido",
             Self::SharedWithMe => "Compartido conmigo",
             Self::Photos => "Fotos",
+            Self::Albums => "Álbumes",
             Self::Trash => "Papelera",
         }
     }
@@ -56,6 +60,7 @@ impl Section {
             Self::SharedByMe => "emblem-shared-symbolic",
             Self::SharedWithMe => "system-users-symbolic",
             Self::Photos => "image-x-generic-symbolic",
+            Self::Albums => "view-grid-symbolic",
             Self::Trash => "user-trash-symbolic",
         }
     }
@@ -67,6 +72,11 @@ impl Section {
 
     pub fn is_trash(self) -> bool {
         matches!(self, Self::Trash)
+    }
+
+    /// Lo de aquí se puede copiar a otra carpeta.
+    pub fn allows_copy_from(self) -> bool {
+        !matches!(self, Self::Trash | Self::Albums)
     }
 }
 
@@ -227,8 +237,11 @@ mod tests {
     fn section_capabilities() {
         assert!(Section::MyFiles.accepts_uploads());
         assert!(!Section::Trash.accepts_uploads());
-        assert_eq!(Section::ALL.len(), 6);
+        assert_eq!(Section::ALL.len(), 7);
         assert!(!Section::SharedByMe.accepts_uploads());
+        assert!(!Section::Albums.accepts_uploads());
+        assert!(!Section::Albums.allows_copy_from());
+        assert_eq!(RemotePath::root(Section::Albums).to_engine(), "/albums");
     }
 
     #[test]

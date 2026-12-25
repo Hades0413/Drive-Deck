@@ -91,7 +91,8 @@ pub fn eligible(node: &Node) -> bool {
 /// que ya se recicló para otro elemento).
 pub fn attach(node: &Node, path: &RemotePath, image: &gtk::Image, bound: &Rc<RefCell<String>>) {
     let Some(service) = service() else { return };
-    if eligible(node) {
+    // Las fotos de un álbum no se descargan por ruta: se ven en «Fotos».
+    if eligible(node) && path.section() != deck_core::Section::Albums {
         service.attach(node, path, image, bound);
     }
 }

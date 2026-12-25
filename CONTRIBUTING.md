@@ -12,7 +12,11 @@
 ## Publicar una versión
 
 1. En `develop`: subir la versión en `Cargo.toml` (workspace) y en `data/*.metainfo.xml`, y añadir la entrada al `CHANGELOG.md`.
-2. PR `develop` → `main`.
+2. PR `develop` → `main` (squash).
+   Si GitHub lo marca en conflicto porque `main` tiene el squash de la versión anterior que
+   `develop` no conoce, primero sincroniza: rama `chore/sincronizar-main` desde `develop`,
+   `git merge -s ours -S origin/main` (no cambia archivos, solo une los historiales) y PR a
+   `develop` con **merge commit**.
 3. Sobre `main`: `git tag -s vX.Y.Z -m "Drive Deck X.Y.Z" && git push origin vX.Y.Z`.
 4. El workflow `release.yml` compila el `.deb`, genera `SHA256SUMS` y la procedencia firmada, y publica la release.
 

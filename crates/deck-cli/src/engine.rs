@@ -19,8 +19,9 @@ use std::time::Duration;
 
 use deck_core::transfer::{is_transient, retry_is_safe};
 use deck_core::{
-    AuthService, Browser, ConflictPolicy, DriveError, DriveResult, Editor, Node, RemotePath,
-    Sharing, TransferSummary, TransferWatch, Transfers, path::validate_name,
+    Albums, AuthService, Browser, ConflictPolicy, DriveError, DriveResult, Editor, Invitation,
+    Invitations, LinkSettings, Node, PublicLink, RemotePath, Role, Section, ShareStatus, Sharing,
+    TransferSummary, TransferWatch, Transfers, path::validate_name,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -53,22 +54,40 @@ impl ProtonCli {
         }
     }
 
+    /// Respuesta del shell: sin código de salida, error = nada en stdout y un
+    /// mensaje en stderr.
+    async fn interpret(&self, reply: crate::session::Reply) -> DriveResult<String> {
+        if reply.stdout.is_empty() && !reply.stderr.trim().is_empty() {
+            let err = classify(&reply.stderr);
+            if err == DriveError::AuthRequired {
+                self.shell.reset().await;
+            }
+            Err(err)
+        } else {
+            Ok(reply.stdout)
+        }
+    }
+
+    /// Órdenes con datos sensibles (contraseña de un enlace): solo por la
+    /// entrada del shell; si no está disponible, se falla en vez de usar un
+    /// proceso suelto.
+    async fn quick_private(&self, args: Vec<String>) -> DriveResult<String> {
+        match self.shell.run(&args, timeouts::QUICK).await {
+            Ok(reply) => self.interpret(reply).await,
+            Err(e @ (DriveError::EngineMissing | DriveError::AuthRequired)) => Err(e),
+            Err(e) => Err(DriveError::Engine(format!(
+                "no se pudo usar la sesión segura del CLI ({e}); inténtalo de nuevo"
+            ))),
+        }
+    }
+
     /// Operación rápida: devuelve stdout si fue bien.
     async fn quick(&self, args: Vec<String>) -> DriveResult<String> {
+        if args::is_sensitive(&args) {
+            return self.quick_private(args).await;
+        }
         match self.shell.run(&args, timeouts::QUICK).await {
-            Ok(reply) => {
-                // En el shell no hay código de salida: error = nada en stdout y
-                // un mensaje en stderr.
-                if reply.stdout.is_empty() && !reply.stderr.trim().is_empty() {
-                    let err = classify(&reply.stderr);
-                    if err == DriveError::AuthRequired {
-                        self.shell.reset().await;
-                    }
-                    Err(err)
-                } else {
-                    Ok(reply.stdout)
-                }
-            }
+            Ok(reply) => self.interpret(reply).await,
             Err(DriveError::EngineMissing) => Err(DriveError::EngineMissing),
             // La sesión no arranca: proceso aparte, como antes.
             Err(e @ (DriveError::Io(_) | DriveError::Engine(_))) => {
@@ -186,7 +205,16 @@ impl AuthService for ProtonCli {
 #[async_trait]
 impl Browser for ProtonCli {
     async fn list(&self, path: &RemotePath) -> DriveResult<Vec<Node>> {
-        let nodes: Vec<CliNode> = self.quick_json(args::list(path)).await?;
+        // Los álbumes tienen sus propias órdenes (`filesystem list /albums` no vale).
+        let args = match (path.section(), path.segments().len()) {
+            (Section::Albums, 0) => args::albums(),
+            (Section::Albums, 1) => args::album_photos(path),
+            (Section::Albums, _) => {
+                return Err(DriveError::NotFound(path.to_engine()));
+            }
+            _ => args::list(path),
+        };
+        let nodes: Vec<CliNode> = self.quick_json(args).await?;
         Ok(nodes.into_iter().map(Node::from).collect())
     }
 
@@ -248,6 +276,11 @@ impl Editor for ProtonCli {
     async fn empty_trash(&self) -> DriveResult<()> {
         self.quick(args::empty_trash()).await.map(drop)
     }
+
+    async fn copy_to(&self, items: &[RemotePath], target: &RemotePath) -> DriveResult<()> {
+        non_empty(items)?;
+        self.batch(args::copy(items, target)).await
+    }
 }
 
 #[async_trait]
@@ -301,14 +334,101 @@ impl Transfers for ProtonCli {
 
 #[async_trait]
 impl Sharing for ProtonCli {
+    async fn share_status(&self, path: &RemotePath) -> DriveResult<ShareStatus> {
+        let out = self.quick(args::share_status(path)).await?;
+        // Sin compartir, el CLI imprime `undefined` en vez de JSON.
+        match out.trim() {
+            "" | "undefined" | "null" => Ok(ShareStatus::default()),
+            text => serde_json::from_str::<serde_json::Value>(text)
+                .map(|v| json::share_status(&v))
+                .map_err(|e| DriveError::Engine(format!("respuesta inesperada del CLI: {e}"))),
+        }
+    }
+
     async fn public_link(&self, path: &RemotePath) -> DriveResult<String> {
+        // `set-url` sustituye la configuración: si ya hay enlace (quizá con
+        // contraseña o caducidad puestas en la web), se lee sin tocarlo.
+        if let Some(link) = self.share_status(path).await?.link {
+            return Ok(link.url);
+        }
         let v: serde_json::Value = self.quick_json(args::set_public_link(path)).await?;
         json::find_public_url(&v)
             .ok_or_else(|| DriveError::Engine("el CLI no devolvió el enlace".into()))
     }
 
+    async fn set_public_link(
+        &self,
+        path: &RemotePath,
+        settings: &LinkSettings,
+    ) -> DriveResult<PublicLink> {
+        settings.validate()?;
+        let out = self.quick(args::set_url(path, settings)).await?;
+        let v: serde_json::Value = serde_json::from_str(out.trim())
+            .map_err(|e| DriveError::Engine(format!("respuesta inesperada del CLI: {e}")))?;
+        json::share_status(&v)
+            .link
+            .ok_or_else(|| DriveError::Engine("el CLI no devolvió el enlace".into()))
+    }
+
     async fn remove_public_link(&self, path: &RemotePath) -> DriveResult<()> {
         self.quick(args::remove_public_link(path)).await.map(drop)
+    }
+
+    async fn invite(
+        &self,
+        path: &RemotePath,
+        emails: &[String],
+        role: Role,
+        message: Option<&str>,
+    ) -> DriveResult<()> {
+        if emails.is_empty() || emails.iter().any(|e| !deck_core::sharing::is_email(e)) {
+            return Err(DriveError::Invalid("revisa los correos".into()));
+        }
+        self.quick(args::invite(path, emails, role, message))
+            .await
+            .map(drop)
+    }
+
+    async fn remove_member(&self, path: &RemotePath, email: &str) -> DriveResult<()> {
+        self.quick(args::remove_member(path, email)).await.map(drop)
+    }
+}
+
+#[async_trait]
+impl Invitations for ProtonCli {
+    async fn invitations(&self) -> DriveResult<Vec<Invitation>> {
+        let v: serde_json::Value = self.quick_json(args::invitations()).await?;
+        Ok(json::invitations(&v))
+    }
+
+    async fn accept_invitation(&self, uid: &str) -> DriveResult<()> {
+        self.quick(args::accept_invitation(uid)).await.map(drop)
+    }
+
+    async fn reject_invitation(&self, uid: &str) -> DriveResult<()> {
+        self.quick(args::reject_invitation(uid)).await.map(drop)
+    }
+}
+
+#[async_trait]
+impl Albums for ProtonCli {
+    async fn create_album(&self, name: &str) -> DriveResult<()> {
+        validate_name(name)?;
+        self.quick(args::create_album(name.trim())).await.map(drop)
+    }
+
+    async fn delete_album(&self, album: &RemotePath) -> DriveResult<()> {
+        if album.section() != Section::Albums || album.segments().len() != 1 {
+            return Err(DriveError::Invalid("eso no es un álbum".into()));
+        }
+        self.quick(args::delete_album(album)).await.map(drop)
+    }
+
+    async fn add_to_album(&self, album: &RemotePath, photos: &[RemotePath]) -> DriveResult<()> {
+        non_empty(photos)?;
+        self.quick(args::add_to_album(album, photos))
+            .await
+            .map(drop)
     }
 }
 
@@ -415,5 +535,36 @@ mod tests {
             seen.load(Ordering::Relaxed)
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Con la cuenta real, solo lectura: estado de compartición, invitaciones y álbumes.
+    #[tokio::test]
+    #[ignore = "usa la cuenta de Proton Drive del equipo"]
+    async fn real_sharing_reads() {
+        let bin = crate::CliInstaller::default()
+            .find()
+            .expect("CLI instalado");
+        let cli = ProtonCli::new(bin);
+        let root = RemotePath::root(Section::MyFiles);
+        let first = cli
+            .list(&root)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("algún elemento");
+        let status = cli
+            .share_status(&root.child(first.path_segment()).unwrap())
+            .await
+            .unwrap();
+        let invitations = cli.invitations().await.unwrap();
+        let albums = cli.list(&RemotePath::root(Section::Albums)).await.unwrap();
+        eprintln!(
+            "enlace: {}; personas: {}; invitaciones: {}; álbumes: {}",
+            status.link.is_some(),
+            status.members.len(),
+            invitations.len(),
+            albums.len()
+        );
     }
 }
