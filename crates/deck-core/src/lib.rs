@@ -21,4 +21,4 @@ pub use error::{DriveError, DriveResult};
 pub use node::{Node, NodeKind};
 pub use path::{RemotePath, Section};
 pub use ports::{AuthService, Browser, DriveService, Editor, Sharing, Transfers};
-pub use transfer::{ConflictPolicy, TransferFailure, TransferSummary};
+pub use transfer::{ConflictPolicy, TransferFailure, TransferSummary, TransferWatch};

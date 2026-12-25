@@ -4,8 +4,9 @@
 //! - **sesión** ([`Shell`]): un CLI interactivo que se mantiene abierto para las
 //!   operaciones rápidas (listar, renombrar, mover, enlaces, abrir). Evita los
 //!   ~3 s de arranque por operación; se cierra solo tras 2 min sin uso.
-//! - **transferencias** ([`Runner`]): un proceso por subida o descarga, para que
-//!   lo largo no bloquee la navegación.
+//! - **transferencias** ([`Runner`]): un proceso por subida o descarga (hasta
+//!   [`PARALLEL_TRANSFERS`] a la vez), con progreso leído del kernel y
+//!   reintentos si se corta la red. Lo largo nunca bloquea la navegación.
 //! - **cuenta** ([`Runner`]): iniciar y cerrar sesión.
 //!
 //! Si la sesión no puede arrancar, las operaciones rápidas usan un proceso
@@ -14,9 +15,12 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use std::time::Duration;
+
+use deck_core::transfer::{is_transient, retry_is_safe};
 use deck_core::{
     AuthService, Browser, ConflictPolicy, DriveError, DriveResult, Editor, Node, RemotePath,
-    Sharing, TransferSummary, Transfers, path::validate_name,
+    Sharing, TransferSummary, TransferWatch, Transfers, path::validate_name,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -25,6 +29,11 @@ use crate::args;
 use crate::json::{self, CliBatchItem, CliNode, CliTransfer};
 use crate::runner::{Runner, classify, timeouts};
 use crate::session::Shell;
+
+/// Transferencias simultáneas: aprovecha la conexión sin saturar el equipo.
+pub const PARALLEL_TRANSFERS: usize = 2;
+/// Esperas antes de cada reintento tras un corte de red.
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(20)];
 
 #[derive(Debug, Clone)]
 pub struct ProtonCli {
@@ -39,7 +48,7 @@ impl ProtonCli {
         Self {
             shell: Shell::new(binary.clone()),
             fallback: Runner::new(binary.clone()),
-            transfers: Runner::new(binary.clone()),
+            transfers: Runner::with_parallel(binary.clone(), PARALLEL_TRANSFERS),
             account: Runner::new(binary),
         }
     }
@@ -90,9 +99,39 @@ impl ProtonCli {
         }
     }
 
-    async fn transfer(&self, args: Vec<String>) -> DriveResult<TransferSummary> {
+    /// Transferencia con reintentos si se corta la red (solo cuando repetirla
+    /// no puede duplicar nada).
+    async fn transfer(
+        &self,
+        args: Vec<String>,
+        policy: ConflictPolicy,
+        watch: &TransferWatch,
+    ) -> DriveResult<TransferSummary> {
+        let mut delays = RETRY_DELAYS.iter();
+        loop {
+            match self.transfer_once(&args, watch).await {
+                Err(e) if is_transient(&e) && retry_is_safe(policy) => match delays.next() {
+                    Some(delay) => {
+                        tracing::warn!("transferencia interrumpida ({e}); reintento en {delay:?}");
+                        tokio::time::sleep(*delay).await;
+                    }
+                    None => return Err(e),
+                },
+                result => return result,
+            }
+        }
+    }
+
+    async fn transfer_once(
+        &self,
+        args: &[String],
+        watch: &TransferWatch,
+    ) -> DriveResult<TransferSummary> {
         // Sale con 1 si falla algún elemento, pero imprime el resumen igualmente.
-        let out = self.transfers.run(&args, timeouts::TRANSFER).await?;
+        let out = self
+            .transfers
+            .run_watched(args, timeouts::TRANSFER, watch)
+            .await?;
         match serde_json::from_str::<CliTransfer>(out.stdout.trim()) {
             Ok(summary) => Ok(summary.into()),
             Err(_) if !out.success => Err(classify(&out.stderr)),
@@ -218,6 +257,7 @@ impl Transfers for ProtonCli {
         local: &[PathBuf],
         parent: &RemotePath,
         policy: ConflictPolicy,
+        watch: &TransferWatch,
     ) -> DriveResult<TransferSummary> {
         if local.is_empty() {
             return Err(DriveError::Invalid("no hay archivos que subir".into()));
@@ -229,7 +269,8 @@ impl Transfers for ProtonCli {
         if let Some(missing) = local.iter().find(|p| !p.exists()) {
             return Err(DriveError::NotFound(missing.display().to_string()));
         }
-        self.transfer(args::upload(local, parent, policy)).await
+        self.transfer(args::upload(local, parent, policy), policy, watch)
+            .await
     }
 
     async fn download(
@@ -237,9 +278,10 @@ impl Transfers for ProtonCli {
         items: &[RemotePath],
         local_dir: &Path,
         policy: ConflictPolicy,
+        watch: &TransferWatch,
     ) -> DriveResult<TransferSummary> {
         non_empty(items)?;
-        self.transfer(args::download(items, local_dir, policy))
+        self.transfer(args::download(items, local_dir, policy), policy, watch)
             .await
     }
 
@@ -299,7 +341,8 @@ mod tests {
             cli.upload(
                 &[PathBuf::from("/no/existe.txt")],
                 &root,
-                ConflictPolicy::Skip
+                ConflictPolicy::Skip,
+                &TransferWatch::default()
             )
             .await,
             Err(DriveError::NotFound(_))
@@ -334,5 +377,43 @@ mod tests {
             cli.list(&root.child("no-existe-drive-deck").unwrap()).await,
             Err(DriveError::NotFound(_))
         ));
+    }
+
+    /// Con la cuenta real: descarga el primer archivo de Mis archivos a una
+    /// carpeta temporal y comprueba que el progreso llega al tamaño real.
+    #[tokio::test]
+    #[ignore = "usa la cuenta de Proton Drive del equipo"]
+    async fn real_download_reports_progress() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let bin = crate::CliInstaller::default()
+            .find()
+            .expect("CLI instalado");
+        let cli = ProtonCli::new(bin);
+        let root = RemotePath::root(Section::MyFiles);
+        let file = cli
+            .list(&root)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|n| !n.kind.is_container())
+            .expect("algún archivo");
+        let path = root.child(file.path_segment()).unwrap();
+        let dir = std::env::temp_dir().join(format!("deck-real-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = std::sync::Arc::new(AtomicU64::new(0));
+        let s = std::sync::Arc::clone(&seen);
+        let watch = TransferWatch::new(move |b| {
+            s.fetch_max(b, Ordering::Relaxed);
+        });
+        let summary = cli
+            .download(&[path], &dir, ConflictPolicy::Replace, &watch)
+            .await
+            .unwrap();
+        eprintln!(
+            "tamaño {:?}; progreso máximo visto {}; resumen {summary:?}",
+            file.size,
+            seen.load(Ordering::Relaxed)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

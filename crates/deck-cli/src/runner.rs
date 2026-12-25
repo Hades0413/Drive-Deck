@@ -1,14 +1,14 @@
 //! Ejecución del CLI: un proceso por operación, sin shell, con tiempo máximo.
 //!
-//! El CLI guarda caché y un bloqueo de eventos en disco, así que las
-//! operaciones se ejecutan de una en una (semáforo) para no pisarse.
+//! Cada `Runner` limita cuántos procesos suyos corren a la vez (semáforo): uno
+//! para la cuenta; unos pocos para las transferencias.
 
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use deck_core::{DriveError, DriveResult};
+use deck_core::{DriveError, DriveResult, TransferWatch};
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -38,9 +38,14 @@ pub mod timeouts {
 
 impl Runner {
     pub fn new(binary: PathBuf) -> Self {
+        Self::with_parallel(binary, 1)
+    }
+
+    /// Hasta `n` procesos a la vez; el resto espera su turno.
+    pub fn with_parallel(binary: PathBuf, n: usize) -> Self {
         Self {
             binary,
-            permits: Arc::new(Semaphore::new(1)),
+            permits: Arc::new(Semaphore::new(n.max(1))),
         }
     }
 
@@ -70,12 +75,54 @@ impl Runner {
         let out = tokio::time::timeout(timeout, self.command(args).output())
             .await
             .map_err(|_| DriveError::Timeout)?
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
-                    DriveError::EngineMissing
+            .map_err(spawn_error)?;
+        Ok(Output {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
+    /// Como [`Self::run`], informando a `watch` de los bytes que lleva escritos
+    /// el proceso (cada medio segundo). Si se cancela el futuro, el proceso muere.
+    pub async fn run_watched(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        watch: &TransferWatch,
+    ) -> DriveResult<Output> {
+        let _turn = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| DriveError::Engine("cerrando".into()))?;
+        tracing::debug!(?args, "proton-drive (transferencia)");
+        let child = self
+            .command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(spawn_error)?;
+        let pid = child.id();
+        let poll = async {
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            loop {
+                tick.tick().await;
+                if let Some(bytes) = pid.and_then(crate::proc_io::written_bytes) {
+                    watch.report(bytes);
                 }
-                _ => DriveError::Io(e.to_string()),
-            })?;
+            }
+        };
+        let work = async {
+            tokio::select! {
+                out = child.wait_with_output() => out,
+                () = poll => unreachable!("el sondeo no termina"),
+            }
+        };
+        let out = tokio::time::timeout(timeout, work)
+            .await
+            .map_err(|_| DriveError::Timeout)?
+            .map_err(|e| DriveError::Io(e.to_string()))?;
         Ok(Output {
             success: out.status.success(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -151,6 +198,15 @@ impl Runner {
     }
 }
 
+fn spawn_error(e: std::io::Error) -> DriveError {
+    match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
+            DriveError::EngineMissing
+        }
+        _ => DriveError::Io(e.to_string()),
+    }
+}
+
 /// Traduce el mensaje de error del CLI a un error del dominio.
 pub fn classify(stderr: &str) -> DriveError {
     let msg = stderr
@@ -195,6 +251,36 @@ mod tests {
             classify(""),
             DriveError::Engine("el CLI terminó con error".into())
         );
+    }
+
+    #[tokio::test]
+    async fn watched_runs_report_progress() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = std::env::temp_dir().join(format!("deck-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake");
+        // El propio shell escribe (printf es interno) y luego espera: el
+        // sondeo tiene tiempo de leer su contador.
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ni=0; while [ $i -lt 2000 ]; do printf '%0100d' 0; i=$((i+1)); done > /dev/null\nsleep 1\necho '{}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let seen = Arc::new(AtomicU64::new(0));
+        let s = Arc::clone(&seen);
+        let watch = TransferWatch::new(move |b| {
+            s.fetch_max(b, Ordering::Relaxed);
+        });
+        let out = Runner::new(fake)
+            .run_watched(&["x".into()], timeouts::QUICK, &watch)
+            .await
+            .unwrap();
+        assert!(out.success);
+        assert_eq!(out.stdout.trim(), "{}");
+        assert!(seen.load(Ordering::Relaxed) >= 200_000, "{seen:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

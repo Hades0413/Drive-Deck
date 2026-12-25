@@ -1,6 +1,8 @@
 //! Un elemento remoto (archivo, carpeta, foto o álbum).
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NodeKind {
     File,
     Folder,
@@ -15,7 +17,7 @@ impl NodeKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     /// Identificador estable (`volumen~nodo`): sirve de ruta si el nombre no se puede descifrar.
     pub uid: String,

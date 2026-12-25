@@ -20,14 +20,37 @@ pub const HELPER: &str = "/usr/libexec/drive-deck/drive-deck-read-helper";
 /// Más allá de esto no se recorre una carpeta buscando lo ilegible.
 const SCAN_LIMIT: usize = 200_000;
 
-/// ¿Se puede leer entero? Las carpetas se recorren (sin seguir enlaces) hasta
-/// encontrar algo ilegible o llegar a [`SCAN_LIMIT`] entradas.
-pub fn is_readable(path: &Path) -> bool {
-    let mut budget = SCAN_LIMIT;
-    readable(path, &mut budget)
+/// Resultado de revisar lo que se va a subir: qué se puede leer, qué necesita
+/// permisos y cuántos bytes suma lo legible (para el progreso).
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub readable: Vec<PathBuf>,
+    pub protected: Vec<PathBuf>,
+    pub bytes: u64,
 }
 
-fn readable(path: &Path, budget: &mut usize) -> bool {
+/// Recorre cada ruta una sola vez: comprueba que se puede leer entera y suma
+/// su tamaño (sin seguir enlaces, hasta [`SCAN_LIMIT`] entradas por ruta).
+pub fn scan(paths: Vec<PathBuf>) -> Scan {
+    let mut out = Scan::default();
+    for path in paths {
+        let (mut budget, mut bytes) = (SCAN_LIMIT, 0);
+        if walk(&path, &mut budget, &mut bytes) {
+            out.bytes += bytes;
+            out.readable.push(path);
+        } else {
+            out.protected.push(path);
+        }
+    }
+    out
+}
+
+/// Bytes que suman unas rutas legibles (p. ej. las copias de lo protegido).
+pub fn total_size(paths: &[PathBuf]) -> u64 {
+    scan(paths.to_vec()).bytes
+}
+
+fn walk(path: &Path, budget: &mut usize, bytes: &mut u64) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
@@ -35,6 +58,7 @@ fn readable(path: &Path, budget: &mut usize) -> bool {
         return true; // el CLI sube el enlace, no lo que apunta
     }
     if meta.is_file() {
+        *bytes += meta.len();
         return std::fs::File::open(path).is_ok();
     }
     if !meta.is_dir() {
@@ -49,16 +73,11 @@ fn readable(path: &Path, budget: &mut usize) -> bool {
             return true;
         }
         *budget -= 1;
-        if !readable(&entry.path(), budget) {
+        if !walk(&entry.path(), budget, bytes) {
             return false;
         }
     }
     true
-}
-
-/// Separa lo que se puede leer de lo que necesita permisos de administrador.
-pub fn partition(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    paths.into_iter().partition(|p| is_readable(p))
 }
 
 /// Ruta local que existe pero no se puede abrir (para «Subir desde ruta protegida»).
@@ -264,9 +283,11 @@ mod tests {
         let secret = locked_dir.join("secreto.txt");
         std::fs::write(&secret, "x").unwrap();
         std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let (readable, protected) = partition(vec![ok.clone(), locked_dir.clone()]);
-        assert_eq!(readable, vec![ok]);
-        assert_eq!(protected, vec![locked_dir]);
+        let scan = scan(vec![ok.clone(), locked_dir.clone()]);
+        assert_eq!(scan.readable, vec![ok.clone()]);
+        assert_eq!(scan.protected, vec![locked_dir]);
+        assert_eq!(scan.bytes, 4);
+        assert_eq!(total_size(&[ok]), 4);
         assert!(exists_privileged(&secret));
         assert!(!exists_privileged(&d.join("no-existe")));
         std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();

@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use crate::error::DriveResult;
 use crate::node::Node;
 use crate::path::RemotePath;
-use crate::transfer::{ConflictPolicy, TransferSummary};
+use crate::transfer::{ConflictPolicy, TransferSummary, TransferWatch};
 
 /// Inicio y cierre de sesión.
 #[async_trait]
@@ -48,7 +48,7 @@ pub trait Editor: Send + Sync {
     async fn empty_trash(&self) -> DriveResult<()>;
 }
 
-/// Subidas y descargas.
+/// Subidas y descargas. `watch` recibe el progreso si el motor puede darlo.
 #[async_trait]
 pub trait Transfers: Send + Sync {
     async fn upload(
@@ -56,6 +56,7 @@ pub trait Transfers: Send + Sync {
         local: &[PathBuf],
         parent: &RemotePath,
         policy: ConflictPolicy,
+        watch: &TransferWatch,
     ) -> DriveResult<TransferSummary>;
 
     async fn download(
@@ -63,6 +64,7 @@ pub trait Transfers: Send + Sync {
         items: &[RemotePath],
         local_dir: &Path,
         policy: ConflictPolicy,
+        watch: &TransferWatch,
     ) -> DriveResult<TransferSummary>;
 
     /// Descarga rápida de un archivo pequeño para abrirlo. Puede usar una
@@ -72,6 +74,7 @@ pub trait Transfers: Send + Sync {
             std::slice::from_ref(item),
             local_dir,
             ConflictPolicy::Replace,
+            &TransferWatch::default(),
         )
         .await
     }

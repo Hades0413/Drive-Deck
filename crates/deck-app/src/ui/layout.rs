@@ -62,6 +62,7 @@ pub struct Layout {
     pub action_bar: gtk::ActionBar,
     pub selection_label: gtk::Label,
     pub btn_open: gtk::Button,
+    pub btn_preview: gtk::Button,
     pub btn_download: gtk::Button,
     pub btn_link: gtk::Button,
     pub btn_cut: gtk::Button,
@@ -127,6 +128,7 @@ fn main_menu() -> gtk::gio::Menu {
     session.append(Some("Cerrar sesión"), Some("win.sign-out"));
     menu.append_section(None, &session);
     let about = gtk::gio::Menu::new();
+    about.append(Some("Preferencias"), Some("win.preferences"));
     about.append(Some("Acerca de Drive Deck"), Some("win.about"));
     menu.append_section(None, &about);
     menu
@@ -336,6 +338,8 @@ impl Layout {
 
         let selection_label = gtk::Label::builder().css_classes(["dim-label"]).build();
         let btn_open = labeled_button("document-open-symbolic", "Abrir");
+        let btn_preview = labeled_button("view-reveal-symbolic", "Vista previa");
+        btn_preview.set_tooltip_text(Some("Vista previa (Espacio)"));
         let btn_download = labeled_button("folder-download-symbolic", "Descargar");
         let btn_link = labeled_button("insert-link-symbolic", "Enlace");
         let btn_cut = labeled_button("edit-cut-symbolic", "Mover");
@@ -355,6 +359,7 @@ impl Layout {
             &btn_link,
             &btn_download,
             &btn_open,
+            &btn_preview,
         ] {
             action_bar.pack_end(b);
         }
@@ -430,6 +435,7 @@ impl Layout {
             action_bar,
             selection_label,
             btn_open,
+            btn_preview,
             btn_download,
             btn_link,
             btn_cut,

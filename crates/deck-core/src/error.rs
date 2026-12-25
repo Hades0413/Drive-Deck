@@ -23,6 +23,9 @@ pub enum DriveError {
     /// Error devuelto por el motor, con su mensaje.
     #[error("{0}")]
     Engine(String),
+    /// El usuario la canceló.
+    #[error("cancelado")]
+    Cancelled,
     /// Error local (disco, permisos…).
     #[error("error local: {0}")]
     Io(String),
