@@ -4,6 +4,7 @@
 //! es `layout`).
 
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use deck_cli::{CliInstaller, CliRelease};
 use deck_core::listing::{self, Query, SortKey, SortOrder};
 use deck_core::{
     Action, ConflictPolicy, DriveError, DriveResult, DriveService, ListingCache, Node, Outcome,
-    Refresh, RemotePath, Section, format,
+    Refresh, RemotePath, Section, TransferWatch, format,
 };
 use relm4::adw::{self, prelude::*};
 use relm4::gtk::{self, gdk, gio, glib};
@@ -22,10 +23,20 @@ use relm4::{Component, ComponentParts, ComponentSender};
 use super::dialogs::{self, ProtectedChoice, TextRequest};
 use super::file_row::FileItem;
 use super::layout::{Layout, page};
+use super::preview;
 use crate::local;
 use crate::services::Services;
+use crate::settings::Settings;
+use crate::store::{ListingStore, Snapshot};
+use crate::thumbs;
 
 const CACHE_FOLDERS: usize = 48;
+/// Subcarpetas que se listan por adelantado al abrir una carpeta.
+const PREFETCH_MAX: usize = 8;
+/// Pausa antes de precargar: lo que pida el usuario va primero.
+const PREFETCH_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
+/// Agrupa escrituras de la caché en disco.
+const SAVE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 const REPO_URL: &str = "https://github.com/Hades0413/Drive-Deck";
 /// Hasta este tamaño, «Abrir» usa la sesión abierta (rápido); más grande, un
 /// proceso aparte para no bloquear la navegación.
@@ -57,6 +68,8 @@ pub struct UploadPlan {
     protected: Vec<PathBuf>,
     parent: RemotePath,
     policy: ConflictPolicy,
+    /// Bytes de lo legible (lo protegido se suma tras copiarlo).
+    bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +86,9 @@ pub enum Msg {
     SearchChanged(String),
     SortBy(SortKey),
     NewFolder,
-    PickUpload { folders: bool },
+    PickUpload {
+        folders: bool,
+    },
     PickProtectedPath,
     Upload(Vec<PathBuf>),
     StartUpload(UploadPlan),
@@ -89,7 +104,20 @@ pub enum Msg {
     DeleteSelected,
     EmptyTrash,
     Run(Action),
-    CheckEngine { manual: bool },
+    /// Archivos recibidos del sistema («Abrir con», `drive-deck archivo…`).
+    FromSystem(Vec<PathBuf>),
+    PreviewSelected,
+    CloseRequested,
+    Preferences,
+    SetSettings(Settings),
+    /// Pinta la carpeta actual desde la caché (sin pedirla).
+    ShowCached,
+    CancelTransfer(u64),
+    Prefetch,
+    SaveListings,
+    CheckEngine {
+        manual: bool,
+    },
     About,
 }
 
@@ -106,11 +134,23 @@ pub enum Cmd {
         path: RemotePath,
         result: DriveResult<Vec<Node>>,
     },
+    Prefetched {
+        path: RemotePath,
+        result: DriveResult<Vec<Node>>,
+    },
     Access {
         parent: RemotePath,
-        readable: Vec<PathBuf>,
-        protected: Vec<PathBuf>,
+        scan: local::Scan,
     },
+    Progress {
+        id: u64,
+        bytes: u64,
+    },
+    TransferTotal {
+        id: u64,
+        total: u64,
+    },
+    Saved,
     Done {
         id: u64,
         result: DriveResult<Outcome>,
@@ -118,12 +158,20 @@ pub enum Cmd {
     Opened {
         id: u64,
         result: DriveResult<PathBuf>,
+        then: AfterFetch,
     },
     Usage(DriveResult<u64>),
     EngineUpdate {
         manual: bool,
         result: DriveResult<Option<CliRelease>>,
     },
+}
+
+/// Qué hacer con un archivo una vez descargado para verlo.
+#[derive(Debug, Clone)]
+pub enum AfterFetch {
+    Launch,
+    Preview { name: String, kind: preview::Kind },
 }
 
 pub struct App {
@@ -144,6 +192,18 @@ pub struct App {
     /// Operaciones rápidas en curso (las transferencias van al panel).
     running: Vec<(u64, String)>,
     next_id: u64,
+    /// Cómo cancelar cada transferencia en curso.
+    cancels: HashMap<u64, tokio::sync::oneshot::Sender<()>>,
+    /// Subcarpetas pendientes de precargar (de la carpeta actual).
+    prefetch: VecDeque<RemotePath>,
+    prefetching: bool,
+    store: ListingStore,
+    save_scheduled: bool,
+    /// Se muestra la última copia guardada mientras arranca la sesión.
+    connecting: bool,
+    settings: Settings,
+    /// Archivos llegados del sistema antes de tener sesión.
+    pending_upload: Vec<PathBuf>,
 }
 
 pub struct Widgets {
@@ -209,7 +269,25 @@ impl Component for App {
             cut: Vec::new(),
             running: Vec::new(),
             next_id: 0,
+            cancels: HashMap::new(),
+            prefetch: VecDeque::new(),
+            prefetching: false,
+            store: ListingStore::default_location(),
+            save_scheduled: false,
+            connecting: false,
+            settings: Settings::load(),
+            pending_upload: Vec::new(),
         };
+        // Solo la instancia principal llega aquí: es seguro limpiar las copias
+        // temporales de sesiones anteriores (abrir y subidas protegidas).
+        let _ = std::fs::remove_dir_all(Services::open_cache_dir());
+        let _ = std::fs::remove_dir_all(local::staging_base());
+        model.install_thumbnails();
+        if model.drive.is_some()
+            && let Some(snapshot) = model.store.load()
+        {
+            model.cache.restore(snapshot.into_entries());
+        }
         model.check_session(&sender);
         let mut widgets = Widgets { ui, list };
         model.render(&mut widgets);
@@ -252,7 +330,7 @@ impl Component for App {
                     if item.node.kind.is_container() {
                         self.navigate(w, &sender, item.path, false);
                     } else {
-                        self.open(&sender, &item);
+                        self.open(w, &sender, &item);
                     }
                 }
             }
@@ -306,7 +384,7 @@ impl Component for App {
             Msg::StartUpload(plan) => self.start_upload(w, &sender, plan),
             Msg::OpenSelected => {
                 if let [item] = selected(w).as_slice() {
-                    self.open(&sender, item);
+                    self.open(w, &sender, item);
                 }
             }
             Msg::DownloadSelected => {
@@ -393,6 +471,58 @@ impl Component for App {
                 Action::EmptyTrash,
             ),
             Msg::Run(action) => self.run(w, &sender, action),
+            Msg::FromSystem(paths) => {
+                if paths.is_empty() {
+                    return;
+                }
+                self.pending_upload.extend(paths);
+                self.flush_pending_upload(w, &sender);
+            }
+            Msg::PreviewSelected => {
+                if let [item] = selected(w).as_slice() {
+                    match preview::kind_of(&item.node) {
+                        Some(kind) => {
+                            let then = AfterFetch::Preview {
+                                name: item.node.display_name().to_owned(),
+                                kind,
+                            };
+                            self.fetch_and(w, &sender, item, then);
+                        }
+                        None if !item.node.kind.is_container() => self.open(w, &sender, item),
+                        None => {}
+                    }
+                }
+            }
+            Msg::CloseRequested => self.close_requested(),
+            Msg::Preferences => self.preferences(&sender),
+            Msg::SetSettings(settings) => {
+                let thumbs_changed = settings.thumbnails != self.settings.thumbnails;
+                self.settings = settings;
+                self.settings.save();
+                if thumbs_changed {
+                    self.install_thumbnails();
+                    if let Some(nodes) = self.cache.get(&self.location) {
+                        self.fill(w, &nodes);
+                    }
+                }
+            }
+            Msg::ShowCached => {
+                let here = self.location.clone();
+                self.navigate(w, &sender, here, false);
+            }
+            Msg::CancelTransfer(id) => {
+                if let Some(cancel) = self.cancels.remove(&id) {
+                    let _ = cancel.send(());
+                }
+            }
+            Msg::Prefetch => {
+                self.prefetch_next(&sender);
+                return;
+            }
+            Msg::SaveListings => {
+                self.save_listings(&sender);
+                return;
+            }
             Msg::CheckEngine { manual } => self.check_engine(&sender, manual),
             Msg::About => self.about(),
         }
@@ -430,6 +560,7 @@ impl Component for App {
                     Ok((path, version)) => {
                         self.drive = Some(Services::engine(&path));
                         self.engine_path = Some(path);
+                        self.install_thumbnails();
                         self.toast(&format!(
                             "Motor de Proton Drive {version} instalado y verificado"
                         ));
@@ -445,18 +576,26 @@ impl Component for App {
                     }
                 }
             }
-            Cmd::Session(result) => match result {
-                Ok(true) => {
-                    self.stage = Stage::Browsing;
-                    let here = self.location.clone();
-                    self.navigate(w, &sender, here, true);
-                    self.refresh_usage(&sender);
-                    sender.input(Msg::CheckEngine { manual: false });
+            Cmd::Session(result) => {
+                let optimistic = std::mem::take(&mut self.connecting);
+                match result {
+                    Ok(true) => {
+                        self.stage = Stage::Browsing;
+                        let here = self.location.clone();
+                        self.navigate(w, &sender, here, true);
+                        self.flush_pending_upload(w, &sender);
+                        self.refresh_usage(&sender);
+                        sender.input(Msg::CheckEngine { manual: false });
+                    }
+                    Ok(false) => self.forget_account(w),
+                    Err(DriveError::EngineMissing) => self.stage = Stage::NeedsEngine,
+                    // Sin conexión: se sigue viendo la última copia.
+                    Err(e) if optimistic => {
+                        self.toast(&format!("Sin conexión ({e}): estás viendo la última copia"));
+                    }
+                    Err(e) => self.stage = Stage::Failed(e.to_string()),
                 }
-                Ok(false) => self.stage = Stage::SignedOut,
-                Err(DriveError::EngineMissing) => self.stage = Stage::NeedsEngine,
-                Err(e) => self.stage = Stage::Failed(e.to_string()),
-            },
+            }
             Cmd::SignInUrl(url) => {
                 if url.starts_with("https://") {
                     self.stage = Stage::SigningIn { url: Some(url) };
@@ -473,11 +612,7 @@ impl Component for App {
                 if let Err(e) = result {
                     self.error_toast(&e);
                 }
-                self.cache.clear();
-                self.cut.clear();
-                w.list.clear();
-                w.ui.usage.set_label("");
-                self.stage = Stage::SignedOut;
+                self.forget_account(w);
             }
             Cmd::Listed { seq, path, result } => {
                 if seq != self.seq {
@@ -490,28 +625,68 @@ impl Component for App {
                         let nodes: Arc<[Node]> = nodes.into();
                         self.cache.put(path, Arc::clone(&nodes));
                         self.fill(w, &nodes);
+                        self.queue_prefetch(&sender, &nodes);
+                        self.schedule_save(&sender);
                     }
                     Err(e) => self.handle_error(&e),
                 }
             }
-            Cmd::Access {
-                parent,
-                readable,
-                protected,
-            } => self.decide_upload(w, &sender, parent, readable, protected),
+            Cmd::Prefetched { path, result } => {
+                self.prefetching = false;
+                if let Ok(mut nodes) = result {
+                    listing::sort(&mut nodes, self.sort);
+                    // Si mientras tanto se abrió esa carpeta, se usa ya.
+                    let nodes: Arc<[Node]> = nodes.into();
+                    if path == self.location && self.loading {
+                        self.loading = false;
+                        self.seq += 1;
+                        self.fill(w, &nodes);
+                    }
+                    self.cache.put(path, nodes);
+                    self.schedule_save(&sender);
+                }
+                sender.input(Msg::Prefetch);
+            }
+            Cmd::Progress { id, bytes } => {
+                w.ui.transfers.progress(id, bytes);
+                return; // solo cambia el panel: sin redibujar el resto
+            }
+            Cmd::TransferTotal { id, total } => {
+                w.ui.transfers.set_total(id, total);
+                return;
+            }
+            Cmd::Saved => return,
+            Cmd::Access { parent, scan } => self.decide_upload(w, &sender, parent, scan),
             Cmd::Done { id, result } => {
                 self.finish_running(id);
+                let was_transfer = self.cancels.remove(&id).is_some();
                 w.ui.transfers.finish(id, result.as_ref());
+                if was_transfer {
+                    self.notify_finished(&result);
+                }
                 match result {
                     Ok(outcome) => self.apply(w, &sender, outcome),
                     Err(e) => self.handle_error(&e),
                 }
             }
-            Cmd::Opened { id, result } => {
+            Cmd::Opened { id, result, then } => {
                 self.finish_running(id);
-                match result {
-                    Ok(path) => launch(&self.window, &path),
-                    Err(e) => self.handle_error(&e),
+                self.cancels.remove(&id);
+                let shown = result.as_ref().map(|_| Outcome {
+                    message: "Abierto".into(),
+                    clipboard: None,
+                    partial_failure: false,
+                    refresh: Refresh::Nothing,
+                    undo: None,
+                });
+                w.ui.transfers.finish(id, shown.as_ref().map_err(|e| *e));
+                match (result, then) {
+                    (Ok(path), AfterFetch::Launch) => launch(&self.window, &path),
+                    (Ok(path), AfterFetch::Preview { name, kind }) => {
+                        preview::show(&self.window, &name, &path, kind);
+                    }
+                    (Err(DriveError::Cancelled), _) => {}
+                    (Err(e), _) => self.handle_error(&e),
                 }
             }
             Cmd::Usage(result) => match result {
@@ -541,6 +716,7 @@ impl Component for App {
                 Err(e) => tracing::info!("comprobación del motor: {e}"),
             },
         }
+        self.quit_if_background_done();
         self.render(w);
     }
 }
@@ -557,7 +733,15 @@ impl App {
             self.stage = Stage::NeedsEngine;
             return;
         };
-        self.stage = Stage::Checking;
+        // Con una copia guardada de la carpeta, se enseña ya y se refresca al
+        // confirmar la sesión; sin ella, pantalla de «Conectando…».
+        if self.stage != Stage::Browsing && self.cache.contains(&self.location) {
+            self.stage = Stage::Browsing;
+            self.connecting = true;
+            sender.input(Msg::ShowCached);
+        } else if self.stage != Stage::Browsing {
+            self.stage = Stage::Checking;
+        }
         sender.oneshot_command(async move { Cmd::Session(drive.is_signed_in().await) });
     }
 
@@ -697,17 +881,153 @@ impl App {
         let Some(drive) = self.drive() else { return };
         let id = self.next_id();
         if action.is_transfer() {
-            w.ui.transfers
-                .start(id, &action.progress_label(), share_target(&action));
+            w.ui.transfers.start(
+                id,
+                &action.progress_label(),
+                self.transfer_total(&action),
+                share_target(&action),
+            );
+            self.spawn_transfer(
+                sender,
+                id,
+                move |watch| async move { action.execute_watched(drive.as_ref(), &watch).await },
+                |id, result| Cmd::Done { id, result },
+            );
         } else {
             self.running.push((id, action.progress_label()));
+            sender.oneshot_command(async move {
+                Cmd::Done {
+                    id,
+                    result: action.execute(drive.as_ref()).await,
+                }
+            });
         }
-        sender.oneshot_command(async move {
-            Cmd::Done {
-                id,
-                result: action.execute(drive.as_ref()).await,
-            }
+    }
+
+    /// Lanza una transferencia cancelable que informa de su progreso; al
+    /// terminar, `finish` convierte el resultado en el mensaje de vuelta.
+    fn spawn_transfer<T, F, Fut, D>(
+        &mut self,
+        sender: &ComponentSender<Self>,
+        id: u64,
+        work: F,
+        finish: D,
+    ) where
+        T: Send + 'static,
+        F: FnOnce(TransferWatch) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = DriveResult<T>> + Send + 'static,
+        D: FnOnce(u64, DriveResult<T>) -> Cmd + Send + 'static,
+    {
+        let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+        self.cancels.insert(id, cancel);
+        sender.command(move |out, _shutdown| async move {
+            let (bytes_out, total_out) = (out.clone(), out.clone());
+            let watch = TransferWatch::new(move |bytes| {
+                let _ = bytes_out.send(Cmd::Progress { id, bytes });
+            })
+            .with_total(move |total| {
+                let _ = total_out.send(Cmd::TransferTotal { id, total });
+            });
+            // Cancelar suelta el futuro: el proceso del CLI muere con él
+            // (kill_on_drop) y una copia temporal se borra al soltarse.
+            let result = tokio::select! {
+                result = work(watch) => result,
+                Ok(()) = cancelled => Err(DriveError::Cancelled),
+            };
+            let _ = out.send(finish(id, result));
         });
+    }
+
+    /// Bytes previstos de una descarga: suma de los archivos elegidos (si hay
+    /// carpetas, se desconoce y la barra se mueve sin porcentaje).
+    fn transfer_total(&self, action: &Action) -> Option<u64> {
+        let Action::Download { items, .. } = action else {
+            return None;
+        };
+        let mut total = 0;
+        for item in items {
+            let listing = self.cache.peek(&item.parent()?)?;
+            let node = listing
+                .iter()
+                .find(|n| Some(n.path_segment()) == item.name())?;
+            if node.kind.is_container() {
+                return None;
+            }
+            total += node.size?;
+        }
+        Some(total)
+    }
+
+    /// Prepara la precarga de las subcarpetas de la carpeta recién listada.
+    fn queue_prefetch(&mut self, sender: &ComponentSender<Self>, nodes: &[Node]) {
+        let here = &self.location;
+        self.prefetch = nodes
+            .iter()
+            .filter(|n| n.kind.is_container())
+            .filter_map(|n| here.child(n.path_segment()).ok())
+            .filter(|p| !self.cache.contains(p))
+            .take(PREFETCH_MAX)
+            .collect();
+        if !self.prefetch.is_empty() && !self.prefetching {
+            let sender = sender.clone();
+            glib::timeout_add_local_once(PREFETCH_DELAY, move || sender.input(Msg::Prefetch));
+        }
+    }
+
+    /// Lista la siguiente subcarpeta pendiente, de una en una y solo si el
+    /// usuario no está esperando un listado.
+    fn prefetch_next(&mut self, sender: &ComponentSender<Self>) {
+        if self.prefetching || self.loading || self.stage != Stage::Browsing {
+            return;
+        }
+        let Some(drive) = self.drive() else { return };
+        let Some(path) = self.prefetch.pop_front() else {
+            return;
+        };
+        if self.cache.contains(&path) {
+            sender.input(Msg::Prefetch);
+            return;
+        }
+        self.prefetching = true;
+        sender.oneshot_command(async move {
+            let result = drive.list(&path).await;
+            Cmd::Prefetched { path, result }
+        });
+    }
+
+    fn schedule_save(&mut self, sender: &ComponentSender<Self>) {
+        if !self.save_scheduled {
+            self.save_scheduled = true;
+            let sender = sender.clone();
+            glib::timeout_add_local_once(SAVE_DELAY, move || sender.input(Msg::SaveListings));
+        }
+    }
+
+    fn save_listings(&mut self, sender: &ComponentSender<Self>) {
+        self.save_scheduled = false;
+        if self.stage != Stage::Browsing {
+            return;
+        }
+        let (store, snapshot) = (self.store.clone(), Snapshot::new(self.cache.snapshot()));
+        sender.oneshot_command(async move {
+            let saved = tokio::task::spawn_blocking(move || store.save(&snapshot)).await;
+            if let Ok(Err(e)) = saved {
+                tracing::warn!("no se pudo guardar la caché de carpetas: {e}");
+            }
+            Cmd::Saved
+        });
+    }
+
+    /// Sesión cerrada o caducada: fuera todo lo de la cuenta (también en disco).
+    fn forget_account(&mut self, w: &mut Widgets) {
+        self.cache.clear();
+        self.store.clear();
+        let _ = std::fs::remove_dir_all(thumbs::dir());
+        self.prefetch.clear();
+        self.cut.clear();
+        w.list.clear();
+        w.ui.usage.set_label("");
+        self.stage = Stage::SignedOut;
     }
 
     fn confirm_then(
@@ -741,15 +1061,10 @@ impl App {
             return;
         }
         sender.oneshot_command(async move {
-            let (readable, protected) =
-                tokio::task::spawn_blocking(move || local::partition(files))
-                    .await
-                    .unwrap_or_default();
-            Cmd::Access {
-                parent,
-                readable,
-                protected,
-            }
+            let scan = tokio::task::spawn_blocking(move || local::scan(files))
+                .await
+                .unwrap_or_default();
+            Cmd::Access { parent, scan }
         });
     }
 
@@ -759,9 +1074,13 @@ impl App {
         w: &Widgets,
         sender: &ComponentSender<Self>,
         parent: RemotePath,
-        readable: Vec<PathBuf>,
-        protected: Vec<PathBuf>,
+        scan: local::Scan,
     ) {
+        let local::Scan {
+            readable,
+            protected,
+            bytes,
+        } = scan;
         let existing: std::collections::HashSet<String> = if parent == self.location {
             w.list
                 .iter()
@@ -793,6 +1112,7 @@ impl App {
                 protected,
                 parent,
                 policy,
+                bytes,
             };
             if !plan.protected.is_empty() {
                 match dialogs::ask_protected(&window, &plan.protected, !plan.readable.is_empty())
@@ -832,33 +1152,39 @@ impl App {
             .flatten()
             .and_then(|p| plan.parent.child(&p.file_name()?.to_string_lossy()).ok());
         let id = self.next_id();
-        w.ui.transfers.start(id, &label, share);
-        sender.oneshot_command(async move {
-            let result = async {
-                // La copia vive hasta que termina la subida y se borra al soltarla.
-                let staging = if plan.protected.is_empty() {
-                    None
-                } else {
-                    Some(local::stage(&plan.protected).await?)
-                };
-                let mut files = plan.readable;
-                files.extend(staging.iter().flat_map(|s| s.paths.iter().cloned()));
-                let Action::Upload { parent, policy, .. } = upload else {
-                    unreachable!()
-                };
-                let outcome = Action::Upload {
-                    files,
-                    parent,
-                    policy,
-                }
-                .execute(drive.as_ref())
-                .await;
-                drop(staging);
-                outcome
+        // Lo protegido aún no se puede medir: el total se completa tras copiarlo.
+        let known = plan.protected.is_empty().then_some(plan.bytes);
+        w.ui.transfers.start(id, &label, known, share);
+        let work = move |watch: TransferWatch| async move {
+            // La copia vive hasta que termina la subida y se borra al soltarla
+            // (también si se cancela: el futuro se suelta con ella dentro).
+            let staging = if plan.protected.is_empty() {
+                None
+            } else {
+                let staged = local::stage(&plan.protected).await?;
+                let copies = staged.paths.clone();
+                let extra = tokio::task::spawn_blocking(move || local::total_size(&copies))
+                    .await
+                    .unwrap_or(0);
+                watch.set_total(plan.bytes + extra);
+                Some(staged)
+            };
+            let mut files = plan.readable;
+            files.extend(staging.iter().flat_map(|s| s.paths.iter().cloned()));
+            let Action::Upload { parent, policy, .. } = upload else {
+                unreachable!()
+            };
+            let outcome = Action::Upload {
+                files,
+                parent,
+                policy,
             }
+            .execute_watched(drive.as_ref(), &watch)
             .await;
-            Cmd::Done { id, result }
-        });
+            drop(staging);
+            outcome
+        };
+        self.spawn_transfer(sender, id, work, |id, result| Cmd::Done { id, result });
     }
 
     fn pick_protected_path(&self, sender: &ComponentSender<Self>) {
@@ -951,10 +1277,22 @@ impl App {
         });
     }
 
-    /// Abre un archivo con la app predeterminada. Si ya se descargó en esta
-    /// sesión y no ha cambiado, se abre al instante; si no, se descarga (por la
-    /// sesión abierta si es pequeño).
-    fn open(&mut self, sender: &ComponentSender<Self>, item: &FileItem) {
+    /// Abre un archivo con la app predeterminada.
+    fn open(&mut self, w: &Widgets, sender: &ComponentSender<Self>, item: &FileItem) {
+        self.fetch_and(w, sender, item, AfterFetch::Launch);
+    }
+
+    /// Trae un archivo para verlo (abrir o vista previa). Si ya se descargó en
+    /// esta sesión y no ha cambiado, al instante. Si es pequeño, por la sesión
+    /// abierta; si es grande, por el panel de transferencias (con progreso y
+    /// cancelable).
+    fn fetch_and(
+        &mut self,
+        w: &Widgets,
+        sender: &ComponentSender<Self>,
+        item: &FileItem,
+        then: AfterFetch,
+    ) {
         let (Some(drive), Some(name)) = (self.drive(), item.node.name.clone()) else {
             self.toast("Este archivo no se puede abrir (nombre no disponible)");
             return;
@@ -963,30 +1301,183 @@ impl App {
         let target = dir.join(&name);
         let cached = std::fs::metadata(&target).ok().map(|m| m.len());
         if cached.is_some() && cached == item.node.size {
-            launch(&self.window, &target);
+            let id = self.next_id();
+            self.update_cmd_opened(sender, id, Ok(target), then);
             return;
         }
-        let (path, size) = (item.path.clone(), item.node.size.unwrap_or(u64::MAX));
+        let path = item.path.clone();
         let id = self.next_id();
-        self.running.push((id, format!("Abriendo «{name}»…")));
-        sender.oneshot_command(async move {
-            let result = async {
-                tokio::fs::create_dir_all(&dir).await?;
-                let summary = if size <= QUICK_OPEN_MAX {
-                    drive.fetch(&path, &dir).await?
-                } else {
-                    drive
-                        .download(std::slice::from_ref(&path), &dir, ConflictPolicy::Replace)
-                        .await?
-                };
-                match summary.failures.first() {
-                    Some(f) => Err(DriveError::Engine(f.error.clone())),
-                    None => Ok(target),
-                }
+        let finish = move |id, result| Cmd::Opened { id, result, then };
+        match item.node.size {
+            Some(size) if size <= QUICK_OPEN_MAX => {
+                self.running.push((id, format!("Abriendo «{name}»…")));
+                sender.oneshot_command(async move {
+                    let result = async {
+                        tokio::fs::create_dir_all(&dir).await?;
+                        downloaded(drive.fetch(&path, &dir).await?, target)
+                    }
+                    .await;
+                    finish(id, result)
+                });
             }
-            .await;
-            Cmd::Opened { id, result }
-        });
+            size => {
+                w.ui.transfers
+                    .start(id, &format!("Abriendo «{name}»"), size, None);
+                self.spawn_transfer(
+                    sender,
+                    id,
+                    move |watch| async move {
+                        tokio::fs::create_dir_all(&dir).await?;
+                        let summary = drive
+                            .download(
+                                std::slice::from_ref(&path),
+                                &dir,
+                                ConflictPolicy::Replace,
+                                &watch,
+                            )
+                            .await?;
+                        downloaded(summary, target)
+                    },
+                    finish,
+                );
+            }
+        }
+    }
+
+    /// Un archivo ya local: se trata como si acabara de descargarse.
+    fn update_cmd_opened(
+        &self,
+        sender: &ComponentSender<Self>,
+        id: u64,
+        result: DriveResult<PathBuf>,
+        then: AfterFetch,
+    ) {
+        sender.oneshot_command(async move { Cmd::Opened { id, result, then } });
+    }
+
+    /// Sube lo recibido del sistema a la carpeta abierta (o a Mis archivos si
+    /// en esta no se puede subir). Si aún no hay sesión, espera a tenerla.
+    fn flush_pending_upload(&mut self, w: &mut Widgets, sender: &ComponentSender<Self>) {
+        if self.stage != Stage::Browsing || self.connecting || self.pending_upload.is_empty() {
+            return;
+        }
+        if !self.location.section().accepts_uploads() {
+            self.navigate(w, sender, RemotePath::root(Section::MyFiles), false);
+        }
+        let files = std::mem::take(&mut self.pending_upload);
+        let target = self
+            .location
+            .name()
+            .unwrap_or(self.location.section().label())
+            .to_owned();
+        self.toast(&format!("Se subirá a «{target}»"));
+        self.check_access(sender, files);
+    }
+
+    /// Cerrar con transferencias en curso: la ventana se oculta y la app sale
+    /// sola al terminar (si así está configurado). Si no, sale ya.
+    fn close_requested(&mut self) {
+        let busy = !self.cancels.is_empty();
+        if busy && self.settings.finish_in_background {
+            self.window.set_visible(false);
+            self.send_notification(
+                "Drive Deck sigue en segundo plano",
+                "Las transferencias continúan; se cerrará sola al terminar.",
+            );
+            return;
+        }
+        self.save_now();
+        relm4::main_application().quit();
+    }
+
+    /// Con la ventana oculta y nada en curso, la app termina.
+    fn quit_if_background_done(&mut self) {
+        if !self.window.is_visible() && self.cancels.is_empty() {
+            self.save_now();
+            relm4::main_application().quit();
+        }
+    }
+
+    fn save_now(&self) {
+        if self.stage == Stage::Browsing
+            && let Err(e) = self.store.save(&Snapshot::new(self.cache.snapshot()))
+        {
+            tracing::warn!("no se pudo guardar la caché de carpetas: {e}");
+        }
+    }
+
+    /// Aviso del sistema al terminar una transferencia sin estar mirando.
+    fn notify_finished(&self, result: &DriveResult<Outcome>) {
+        if !self.settings.notifications || self.window.is_active() {
+            return;
+        }
+        match result {
+            Ok(o) if o.partial_failure => {
+                self.send_notification("Transferencia con errores", &o.message)
+            }
+            Ok(o) => self.send_notification("Transferencia terminada", &o.message),
+            Err(DriveError::Cancelled) => {}
+            Err(e) => self.send_notification("La transferencia falló", &e.to_string()),
+        }
+    }
+
+    fn send_notification(&self, title: &str, body: &str) {
+        let n = gio::Notification::new(title);
+        n.set_body(Some(body));
+        n.set_default_action("app.activate");
+        relm4::main_application().send_notification(None, &n);
+    }
+
+    /// Activa las miniaturas con su propio motor (no compite con la navegación).
+    fn install_thumbnails(&self) {
+        let service = match (&self.engine_path, self.settings.thumbnails) {
+            (Some(path), true) => Some(thumbs::Thumbnails::new(Services::engine(path))),
+            _ => None,
+        };
+        thumbs::install(service);
+    }
+
+    fn preferences(&self, sender: &ComponentSender<Self>) {
+        let page = adw::PreferencesPage::new();
+        let group = adw::PreferencesGroup::builder().title("General").build();
+        let current = self.settings.clone();
+        let switch = |title: &str, subtitle: &str, active: bool| {
+            let row = adw::SwitchRow::builder()
+                .title(title)
+                .subtitle(subtitle)
+                .active(active)
+                .build();
+            group.add(&row);
+            row
+        };
+        let thumbs_row = switch(
+            "Miniaturas de imágenes",
+            "Descarga cada imagen una vez para mostrarla en pequeño",
+            current.thumbnails,
+        );
+        let background_row = switch(
+            "Terminar transferencias al cerrar",
+            "Si cierras la ventana con algo en curso, sigue en segundo plano y se cierra al acabar",
+            current.finish_in_background,
+        );
+        let notify_row = switch(
+            "Avisos del sistema",
+            "Avisar al terminar una transferencia si no estás mirando la ventana",
+            current.notifications,
+        );
+        page.add(&group);
+        let dialog = adw::PreferencesDialog::builder()
+            .title("Preferencias")
+            .build();
+        dialog.add(&page);
+        let sender = sender.clone();
+        let read = move || Settings {
+            thumbnails: thumbs_row.is_active(),
+            finish_in_background: background_row.is_active(),
+            notifications: notify_row.is_active(),
+        };
+        dialog.connect_closed(move |_| sender.input(Msg::SetSettings(read())));
+        dialog.present(Some(&self.window));
     }
 
     fn apply(&mut self, w: &mut Widgets, sender: &ComponentSender<Self>, outcome: Outcome) {
@@ -1003,6 +1494,7 @@ impl App {
             toast.connect_button_clicked(move |_| sender.input(Msg::Run((*undo).clone())));
         }
         w.ui.toasts.add_toast(toast);
+        let changed = outcome.refresh != Refresh::Nothing;
         let stale = match outcome.refresh {
             Refresh::Nothing => false,
             Refresh::Everything => {
@@ -1018,6 +1510,9 @@ impl App {
             let here = self.location.clone();
             self.navigate(w, sender, here, true);
             self.refresh_usage(sender);
+        }
+        if changed {
+            self.schedule_save(sender);
         }
     }
 
@@ -1153,10 +1648,13 @@ impl App {
             ui.empty.set(icon, title, text);
         }
 
-        ui.busy.set_visible(!self.running.is_empty());
-        ui.busy.set_spinning(!self.running.is_empty());
-        ui.busy_label.set_visible(!self.running.is_empty());
-        if let Some((_, label)) = self.running.last() {
+        let busy = !self.running.is_empty() || self.connecting;
+        ui.busy.set_visible(busy);
+        ui.busy.set_spinning(busy);
+        ui.busy_label.set_visible(busy);
+        if self.running.is_empty() && self.connecting {
+            ui.busy_label.set_label("Conectando…");
+        } else if let Some((_, label)) = self.running.last() {
             let extra = self.running.len() - 1;
             ui.busy_label.set_label(&if extra > 0 {
                 format!("{label} (+{extra})")
@@ -1195,6 +1693,8 @@ impl App {
         ui.btn_restore.set_visible(in_trash);
         ui.btn_delete.set_visible(in_trash);
         ui.btn_open.set_visible(!in_trash && single_file);
+        ui.btn_preview
+            .set_visible(!in_trash && n == 1 && preview::kind_of(&sel[0].node).is_some());
         ui.btn_download.set_visible(!in_trash);
         ui.btn_link.set_visible(!in_trash && n == 1);
         ui.btn_cut
@@ -1276,6 +1776,14 @@ fn upload_label(files: &[PathBuf], count: usize) -> String {
     }
 }
 
+/// Comprueba el resumen de una descarga de un archivo y devuelve dónde quedó.
+fn downloaded(summary: deck_core::TransferSummary, target: PathBuf) -> DriveResult<PathBuf> {
+    match summary.failures.first() {
+        Some(f) => Err(DriveError::Engine(f.error.clone())),
+        None => Ok(target),
+    }
+}
+
 fn launch(window: &adw::ApplicationWindow, path: &std::path::Path) {
     let file = gio::File::for_path(path);
     gtk::FileLauncher::new(Some(&file)).launch(Some(window), gio::Cancellable::NONE, |r| {
@@ -1306,6 +1814,12 @@ fn connect(
     on(&ui.status_button, Msg::StatusAction);
     on(&ui.back, Msg::Up);
     on(&ui.btn_open, Msg::OpenSelected);
+    on(&ui.btn_preview, Msg::PreviewSelected);
+    let s = sender.clone();
+    window.connect_close_request(move |_| {
+        s.input(Msg::CloseRequested);
+        glib::Propagation::Stop
+    });
     on(&ui.btn_download, Msg::DownloadSelected);
     on(&ui.btn_link, Msg::LinkSelected);
     on(&ui.btn_cut, Msg::CutSelected);
@@ -1320,6 +1834,9 @@ fn connect(
     let s = sender.clone();
     ui.transfers
         .connect_share(move |path| s.input(Msg::Run(Action::PublicLink(path))));
+    let s = sender.clone();
+    ui.transfers
+        .connect_cancel(move |id| s.input(Msg::CancelTransfer(id)));
     let s = sender.clone();
     ui.paste_banner
         .connect_button_clicked(move |_| s.input(Msg::Paste));
@@ -1366,7 +1883,9 @@ fn connect(
     ui.content.add_controller(drop);
 
     // Acciones de ventana (menús) con su atajo global.
-    let global: [(&str, Msg, &[&str]); 15] = [
+    let global: [(&str, Msg, &[&str]); 17] = [
+        ("preferences", Msg::Preferences, &["<Control>comma"]),
+        ("preview", Msg::PreviewSelected, &[]),
         (
             "upload-files",
             Msg::PickUpload { folders: false },
@@ -1413,6 +1932,7 @@ fn connect(
         ("<Control>v", "win.paste"),
         ("Escape", "win.cancel-cut"),
         ("BackSpace", "win.up"),
+        ("space", "win.preview"),
     ] {
         local.add_shortcut(gtk::Shortcut::new(
             gtk::ShortcutTrigger::parse_string(accel),

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use crate::error::DriveResult;
 use crate::path::{RemotePath, Section};
 use crate::ports::DriveService;
-use crate::transfer::ConflictPolicy;
+use crate::transfer::{ConflictPolicy, TransferWatch};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -132,6 +132,15 @@ impl Action {
     }
 
     pub async fn execute(self, drive: &dyn DriveService) -> DriveResult<Outcome> {
+        self.execute_watched(drive, &TransferWatch::default()).await
+    }
+
+    /// Como [`Self::execute`], informando del progreso de las transferencias.
+    pub async fn execute_watched(
+        self,
+        drive: &dyn DriveService,
+        watch: &TransferWatch,
+    ) -> DriveResult<Outcome> {
         match self {
             Self::CreateFolder { parent, name } => {
                 drive.create_folder(&parent, &name).await?;
@@ -211,7 +220,7 @@ impl Action {
                 parent,
                 policy,
             } => {
-                let s = drive.upload(&files, &parent, policy).await?;
+                let s = drive.upload(&files, &parent, policy, watch).await?;
                 Ok(Outcome {
                     message: s.describe("subidos"),
                     clipboard: None,
@@ -221,7 +230,7 @@ impl Action {
                 })
             }
             Self::Download { items, dir, policy } => {
-                let s = drive.download(&items, &dir, policy).await?;
+                let s = drive.download(&items, &dir, policy, watch).await?;
                 Ok(Outcome {
                     message: format!("{} en {}", s.describe("descargados"), dir.display()),
                     clipboard: None,
@@ -337,7 +346,9 @@ pub(crate) mod tests {
             f: &[PathBuf],
             _: &RemotePath,
             _: ConflictPolicy,
+            w: &TransferWatch,
         ) -> DriveResult<TransferSummary> {
+            w.report(1);
             Ok(TransferSummary {
                 transferred_items: f.len() as u64,
                 failed_items: 1,
@@ -349,6 +360,7 @@ pub(crate) mod tests {
             _: &[RemotePath],
             _: &Path,
             _: ConflictPolicy,
+            _: &TransferWatch,
         ) -> DriveResult<TransferSummary> {
             Ok(TransferSummary::default())
         }

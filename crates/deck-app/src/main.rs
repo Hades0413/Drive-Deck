@@ -3,12 +3,22 @@
 //! Capas: `deck-core` (dominio y puertos) ← `deck-cli` (adaptador del CLI
 //! oficial) ← este binario (interfaz). Solo `services` conoce el adaptador.
 
+mod fsutil;
 mod local;
 mod presentation;
 mod services;
+mod settings;
+mod store;
+mod thumbs;
 mod ui;
 
 pub const APP_ID: &str = "io.github.hades0413.DriveDeck";
+
+use relm4::gtk::{gio, prelude::*};
+
+/// Mensajes que llegan de fuera de la ventana (otra instancia, el gestor de
+/// archivos): `drive-deck archivo…` sube esos archivos en la app ya abierta.
+static BROKER: relm4::MessageBroker<ui::window::Msg> = relm4::MessageBroker::new();
 
 fn main() {
     tracing_subscriber::fmt()
@@ -18,11 +28,21 @@ fn main() {
         )
         .init();
 
-    // Copias temporales de sesiones anteriores (abrir y subidas protegidas).
-    let _ = std::fs::remove_dir_all(services::Services::open_cache_dir());
-    let _ = std::fs::remove_dir_all(local::staging_base());
-
-    let app = relm4::RelmApp::new(APP_ID);
+    let app = relm4::RelmApp::new(APP_ID).with_broker(&BROKER);
+    let gapp = relm4::main_application();
+    gapp.set_flags(gio::ApplicationFlags::HANDLES_OPEN);
+    // Solo la instancia principal recibe esto; una segunda ejecución entrega
+    // los archivos y termina sin tocar nada más.
+    gapp.connect_open(|app, files, _hint| {
+        let paths: Vec<_> = files
+            .iter()
+            .filter_map(gio::prelude::FileExt::path)
+            .collect();
+        BROKER.send(ui::window::Msg::FromSystem(paths));
+        if let Some(window) = app.windows().first() {
+            window.present();
+        }
+    });
     relm4::set_global_css(include_str!("ui/style.css"));
     app.run::<ui::window::App>(services::Services::default());
 }

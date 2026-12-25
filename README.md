@@ -13,11 +13,16 @@ Rust y construido sobre el **CLI oficial** de Proton Drive.
 | Explorar Mis archivos, Dispositivos, Fotos, Compartido, Compartido conmigo y Papelera | Barra lateral + tabla Nombre · Modificado · Tamaño, ordenable con un clic |
 | Subir archivos y carpetas | Botón **Nuevo**, `Ctrl+U` o **arrastrar y soltar** desde el gestor de archivos |
 | Subir archivos **protegidos** (de root u otros usuarios) | La app lo detecta y pide la contraseña del equipo con la ventana del sistema (polkit); también «Subir desde una ruta protegida…» |
-| Panel de transferencias | En curso, hechas o con error; **Compartir** al terminar una subida |
+| Panel de transferencias | **Progreso real**, velocidad y tiempo restante; **cancelar**; dos a la vez; reintento automático si se corta la red; **Compartir** al terminar una subida |
+| Desde el gestor de archivos | «Abrir con → Drive Deck» o `drive-deck archivo…` sube a la carpeta abierta; con `python3-nautilus`, «Subir a Proton Drive» en el clic derecho |
+| Arranque instantáneo | Muestra la última copia de cada carpeta mientras conecta y precarga las subcarpetas |
+| Vista previa | `Espacio` sobre imágenes y texto, sin abrir otro programa |
+| Miniaturas | De las imágenes visibles, guardadas en disco (desactivables en Preferencias) |
+| Segundo plano y avisos | Al cerrar con transferencias en curso, terminan antes de salir; aviso del sistema al acabar |
 | Espacio usado | En la barra lateral («Mis archivos ocupan …») |
 | Repetidos al subir | Pregunta: nueva versión (no se pierde nada), conservar ambos u omitir |
 | Descargar | Elige carpeta; nunca pisa archivos locales (renombra) |
-| Abrir | Doble clic: descarga temporal y abre con la app predeterminada |
+| Abrir | Doble clic: descarga temporal y abre con la app predeterminada (los grandes, con progreso y cancelables) |
 | Nueva carpeta, renombrar, mover (cortar/pegar) | `Ctrl+Shift+N`, `F2`, `Ctrl+X`/`Ctrl+V` |
 | Papelera | `Supr` envía a la papelera con **Deshacer**; restaurar, borrar para siempre, vaciar |
 | Enlace público | Crea y copia el enlace; si ya existe, copiar o quitar |
@@ -48,14 +53,15 @@ Rust y construido sobre el **CLI oficial** de Proton Drive.
 ```
 crates/
 ├── deck-core   Dominio y puertos (sin GTK, sin procesos, sin red)
-│   ├── node, path, transfer   Modelo: Node, RemotePath, Section, ConflictPolicy…
+│   ├── node, path, transfer   Modelo: Node, RemotePath, ConflictPolicy, progreso, reintentos…
 │   ├── ports                  Traits segregados: AuthService, Browser, Editor, Transfers, Sharing
 │   ├── actions                Casos de uso como valores (patrón Command) → Outcome
 │   ├── listing, cache         Orden natural, filtro sin tildes, caché LRU de carpetas
 │   └── format                 Tamaños y fechas en español
 ├── deck-cli    Adaptador: implementa los puertos con `proton-drive … --json`
 │   ├── session                Shell interactivo del CLI siempre abierto para lo rápido (se cierra tras 2 min sin uso)
-│   ├── runner                 Procesos sin shell, tiempo máximo (transferencias, cuenta y respaldo)
+│   ├── runner                 Procesos sin shell, tiempo máximo, cola con paralelismo acotado
+│   ├── proc_io                Progreso de transferencias leído de /proc/<pid>/io
 │   ├── args                   Argumentos de cada operación (un solo sitio que cambiar)
 │   ├── json                   Formato JSON del CLI → dominio (tolerante a campos nuevos)
 │   ├── engine                 ProtonCli: los puertos
@@ -63,10 +69,12 @@ crates/
 ├── deck-helper Ayudante privilegiado de solo lectura (solo `std`, validación probada)
 └── deck-app    Binario `drive-deck` (relm4 + libadwaita)
     ├── services               Raíz de composición: único sitio que conoce ProtonCli
-    ├── local                  Qué se puede leer y copia temporal de lo protegido (pkexec + tar)
+    ├── local                  Qué se puede leer, cuánto ocupa y copia de lo protegido (pkexec + tar)
+    ├── store, settings        Última copia de las carpetas y preferencias (escritura atómica, 0600)
+    ├── thumbs                 Miniaturas: solo filas visibles, LIFO, motor propio, caché en disco
     ├── presentation           Iconos y columnas (puro, probado)
     └── ui/                    layout (estructura), window (orquesta), file_row, transfers,
-                               info_page y dialogs (componentes reutilizables)
+                               preview, info_page y dialogs (componentes reutilizables)
 ```
 
 Principios:
@@ -83,20 +91,30 @@ Principios:
 
 Medido con la cuenta real (CLI 0.9.0):
 
-| Operación | Un proceso por operación (0.1) | Sesión abierta (0.2) |
-| --- | --- | --- |
-| Listar una carpeta | 2,2 – 4,4 s | ~0,5 s |
-| Abrir un archivo de 1,1 MB | ~8 s | sin el arranque de ~3 s, y al instante si ya se abrió en esta sesión |
+| Operación | 0.1 (un proceso por operación) | 0.2 (sesión abierta) | 0.3 |
+| --- | --- | --- | --- |
+| Abrir la app con sesión | 4–7 s hasta ver archivos | ~4 s | **al instante** (última copia) |
+| Listar una carpeta | 2,2 – 4,4 s | ~0,5 s | **al instante** si se precargó |
+| Abrir un archivo de 1,1 MB | ~8 s | sin los ~3 s de arranque | igual, y al instante si ya se abrió |
 
 - **Sesión del CLI.** Cada `proton-drive` nuevo tarda ~3 s en arrancar (Node, sesión, claves).
   Drive Deck mantiene abierto su shell interactivo para las operaciones rápidas. Se cierra
   solo tras 2 minutos sin uso: mientras está abierto ocupa ~99 MB de RSS (40 MB propios) y
   cerrado no ocupa nada.
-- Las subidas y descargas usan un proceso aparte: la navegación nunca espera a una transferencia.
+- Las subidas y descargas usan un proceso aparte (dos a la vez como mucho): la navegación nunca
+  espera a una transferencia.
+- **Progreso sin coste.** El CLI no informa del avance; Drive Deck lee del kernel los bytes que
+  escribe el proceso (`/proc/<pid>/io`) cada medio segundo. Probado con la cuenta real: 1,18 MB
+  contados para un archivo de 1,15 MB.
+- **Precarga prudente.** Tras abrir una carpeta y 0,7 s sin actividad, lista hasta 8 subcarpetas
+  de una en una; lo que pida el usuario va siempre primero.
+- **Miniaturas por su carril.** Usan otra sesión del CLI (que también se cierra sola), solo para
+  filas visibles, de una en una; un scroll rápido descarta lo que ya no se ve.
 - `GtkListView` recicla filas; caché LRU de 48 carpetas; las respuestas viejas se descartan.
-- Memoria de la interfaz: ~17 MB propios sin aceleración gráfica. En un escritorio Wayland con
-  NVIDIA, el renderizador GL de GTK y el driver suben el total (medido: 251 MB de RSS y 98 MB
-  propios).
+- Memoria de la interfaz medida en un escritorio Wayland con NVIDIA según el renderizador de
+  GTK: **ngl (el predeterminado) 192 MB de RSS / 40 MB propios**; gl 244 / 94; vulkan 319 / 99;
+  cairo 179 / 49 (pero más CPU). La mayor parte del RSS son bibliotecas compartidas del driver.
+  Sin aceleración gráfica, ~17 MB propios.
 - Binario de 2,7 MB (LTO, `strip`, `panic=abort`).
 
 ## Compilar
@@ -117,13 +135,12 @@ Para ver más registro: `DRIVE_DECK_LOG=debug`.
 
 El CLI oficial (0.9.x) no ofrece todavía:
 
-- progreso en vivo de las transferencias (solo un resumen al terminar);
-- cuota de almacenamiento;
-- búsqueda global.
+- cuota de almacenamiento (por eso se muestra lo que ocupan tus archivos, no el total del plan);
+- búsqueda en el servidor;
+- miniaturas ya generadas (Drive Deck descarga la imagen una vez para hacer la suya).
 
-Por eso la barra del panel de transferencias se mueve sin porcentaje y el espacio usado no
-muestra el total del plan. Drive Deck lo incorporará cuando el motor lo exponga. Fotos y
-álbumes se listan en su sección; la gestión de álbumes llegará más adelante.
+El progreso de una carpeta descargada se muestra sin porcentaje (no se sabe su tamaño de
+antemano). Arrastrar desde la app al escritorio no es posible en GTK4 sin descargar antes.
 
 ## Licencia
 

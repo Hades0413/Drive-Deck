@@ -1,9 +1,11 @@
 //! Rutas remotas: una sección raíz (Mis archivos, Papelera…) más segmentos.
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{DriveError, DriveResult};
 
 /// Secciones raíz de Proton Drive que muestra la app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Section {
     MyFiles,
     Devices,
@@ -69,10 +71,28 @@ impl Section {
 }
 
 /// Ruta dentro de una sección. Inmutable: cada navegación crea una nueva.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Al leerla de disco se valida igual que al construirla.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawPath")]
 pub struct RemotePath {
     section: Section,
     segments: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawPath {
+    section: Section,
+    segments: Vec<String>,
+}
+
+impl TryFrom<RawPath> for RemotePath {
+    type Error = DriveError;
+
+    fn try_from(raw: RawPath) -> DriveResult<Self> {
+        raw.segments
+            .iter()
+            .try_fold(Self::root(raw.section), |path, s| path.child(s))
+    }
 }
 
 impl RemotePath {
@@ -209,5 +229,14 @@ mod tests {
         assert!(!Section::Trash.accepts_uploads());
         assert_eq!(Section::ALL.len(), 6);
         assert!(!Section::SharedByMe.accepts_uploads());
+    }
+
+    #[test]
+    fn deserializing_validates() {
+        let ok = RemotePath::root(Section::MyFiles).child("a").unwrap();
+        let json = serde_json::to_string(&ok).unwrap();
+        assert_eq!(serde_json::from_str::<RemotePath>(&json).unwrap(), ok);
+        let bad = r#"{"section":"MyFiles","segments":["a\u0000b"]}"#;
+        assert!(serde_json::from_str::<RemotePath>(bad).is_err());
     }
 }
