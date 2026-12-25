@@ -2,18 +2,31 @@
 //! (`window.rs`) conecta las señales y decide qué se muestra.
 
 use deck_core::Section;
+use deck_core::listing::SortKey;
 use relm4::adw::{self, prelude::*};
 use relm4::gtk;
 
 use super::info_page::InfoPage;
+use super::transfers::TransfersPanel;
 
-/// Páginas de la pila principal.
+/// Páginas de las pilas.
 pub mod page {
     pub const STATUS: &str = "status";
     pub const BROWSER: &str = "browser";
     pub const LIST: &str = "list";
     pub const EMPTY: &str = "empty";
     pub const LOADING: &str = "loading";
+}
+
+/// Anchos de las columnas Modificado y Tamaño (cabecera y filas comparten valor).
+pub const DATE_WIDTH: i32 = 150;
+pub const SIZE_WIDTH: i32 = 90;
+
+#[derive(Debug)]
+pub struct SortHeader {
+    pub key: SortKey,
+    pub button: gtk::Button,
+    pub arrow: gtk::Image,
 }
 
 #[derive(Debug)]
@@ -25,23 +38,25 @@ pub struct Layout {
     pub status_button: gtk::Button,
     pub status_progress: gtk::ProgressBar,
     pub status_link: gtk::LinkButton,
-    // Explorador
+    // Barra lateral
     pub split: adw::NavigationSplitView,
     pub sections: gtk::ListBox,
+    pub usage: gtk::Label,
+    // Contenido
     pub content_page: adw::NavigationPage,
     pub back: gtk::Button,
     pub title: adw::WindowTitle,
     pub search_toggle: gtk::ToggleButton,
     pub search_bar: gtk::SearchBar,
     pub search_entry: gtk::SearchEntry,
-    pub new_folder: gtk::Button,
-    pub upload: gtk::MenuButton,
     pub busy: gtk::Spinner,
     pub busy_label: gtk::Label,
-    pub sort: gtk::DropDown,
+    pub columns: gtk::Box,
+    pub sort_headers: Vec<SortHeader>,
     pub content: gtk::Stack,
     pub list_scroller: gtk::ScrolledWindow,
     pub empty: InfoPage,
+    pub transfers: TransfersPanel,
     pub paste_banner: adw::Banner,
     pub trash_banner: adw::Banner,
     pub action_bar: gtk::ActionBar,
@@ -54,13 +69,6 @@ pub struct Layout {
     pub btn_trash: gtk::Button,
     pub btn_restore: gtk::Button,
     pub btn_delete: gtk::Button,
-}
-
-fn icon_button(icon: &str, tooltip: &str) -> gtk::Button {
-    gtk::Button::builder()
-        .icon_name(icon)
-        .tooltip_text(tooltip)
-        .build()
 }
 
 fn labeled_button(icon: &str, label: &str) -> gtk::Button {
@@ -85,6 +93,73 @@ fn section_row(section: Section) -> gtk::ListBoxRow {
     row.append(&gtk::Image::from_icon_name(section.icon()));
     row.append(&gtk::Label::new(Some(section.label())));
     gtk::ListBoxRow::builder().child(&row).build()
+}
+
+/// Menú «Nuevo» (como en la web): subir, carpeta nueva y subida protegida.
+fn new_menu() -> gtk::gio::Menu {
+    let menu = gtk::gio::Menu::new();
+    let upload = gtk::gio::Menu::new();
+    upload.append(Some("Subir archivos…"), Some("win.upload-files"));
+    upload.append(Some("Subir carpeta…"), Some("win.upload-folders"));
+    menu.append_section(None, &upload);
+    let create = gtk::gio::Menu::new();
+    create.append(Some("Carpeta nueva…"), Some("win.new-folder"));
+    menu.append_section(None, &create);
+    let protected = gtk::gio::Menu::new();
+    protected.append(
+        Some("Subir desde una ruta protegida…"),
+        Some("win.upload-protected"),
+    );
+    menu.append_section(None, &protected);
+    menu
+}
+
+fn main_menu() -> gtk::gio::Menu {
+    let menu = gtk::gio::Menu::new();
+    let main = gtk::gio::Menu::new();
+    main.append(Some("Recargar"), Some("win.reload"));
+    main.append(
+        Some("Buscar actualización del motor"),
+        Some("win.check-engine"),
+    );
+    menu.append_section(None, &main);
+    let session = gtk::gio::Menu::new();
+    session.append(Some("Cerrar sesión"), Some("win.sign-out"));
+    menu.append_section(None, &session);
+    let about = gtk::gio::Menu::new();
+    about.append(Some("Acerca de Drive Deck"), Some("win.about"));
+    menu.append_section(None, &about);
+    menu
+}
+
+fn sort_header(label: &str, key: SortKey, width: Option<i32>, xalign: f32) -> SortHeader {
+    let text = gtk::Label::builder()
+        .label(label)
+        .xalign(xalign)
+        .hexpand(true)
+        .build();
+    let arrow = gtk::Image::builder()
+        .icon_name("pan-down-symbolic")
+        .visible(false)
+        .build();
+    let inner = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    inner.append(&text);
+    inner.append(&arrow);
+    let button = gtk::Button::builder()
+        .child(&inner)
+        .css_classes(["flat", "column-header"])
+        .tooltip_text(format!("Ordenar por {}", label.to_lowercase()))
+        .build();
+    // `hexpand` explícito: si no, la etiqueta interior expande también las
+    // columnas de ancho fijo y la cabecera no cuadra con las filas.
+    match width {
+        Some(w) => {
+            button.set_width_request(w);
+            button.set_hexpand(false);
+        }
+        None => button.set_hexpand(true),
+    }
+    SortHeader { key, button, arrow }
 }
 
 impl Layout {
@@ -114,50 +189,71 @@ impl Layout {
         status_view.set_content(Some(status.widget()));
 
         // --- Barra lateral -------------------------------------------------
+        let new_button = gtk::MenuButton::builder()
+            .menu_model(&new_menu())
+            .css_classes(["suggested-action", "pill", "new-button"])
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        new_button.set_child(Some(
+            &adw::ButtonContent::builder()
+                .icon_name("list-add-symbolic")
+                .label("Nuevo")
+                .build(),
+        ));
         let sections = gtk::ListBox::builder()
             .css_classes(["navigation-sidebar"])
             .build();
         for s in Section::ALL {
             sections.append(&section_row(s));
         }
+        let usage = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["dim-label", "caption"])
+            .margin_start(18)
+            .margin_end(18)
+            .margin_bottom(12)
+            .margin_top(6)
+            .build();
+        let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        sidebar_box.append(&new_button);
+        sidebar_box.append(
+            &gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vexpand(true)
+                .child(&sections)
+                .build(),
+        );
+        sidebar_box.append(&usage);
         let sidebar_header = adw::HeaderBar::new();
-        let menu = gio_menu();
         sidebar_header.pack_end(
             &gtk::MenuButton::builder()
                 .icon_name("open-menu-symbolic")
-                .menu_model(&menu)
+                .menu_model(&main_menu())
                 .tooltip_text("Menú principal")
                 .primary(true)
                 .build(),
         );
         let sidebar_view = adw::ToolbarView::new();
         sidebar_view.add_top_bar(&sidebar_header);
-        sidebar_view.set_content(Some(
-            &gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Never)
-                .child(&sections)
-                .build(),
-        ));
+        sidebar_view.set_content(Some(&sidebar_box));
         let sidebar_page = adw::NavigationPage::builder()
             .title("Drive Deck")
             .child(&sidebar_view)
             .build();
 
         // --- Contenido -----------------------------------------------------
-        let back = icon_button("go-up-symbolic", "Carpeta superior (Alt+↑)");
+        let back = gtk::Button::builder()
+            .icon_name("go-up-symbolic")
+            .tooltip_text("Carpeta superior (Alt+↑)")
+            .build();
         let title = adw::WindowTitle::new("Mis archivos", "");
         let search_toggle = gtk::ToggleButton::builder()
             .icon_name("system-search-symbolic")
             .tooltip_text("Buscar en esta carpeta (Ctrl+F)")
-            .build();
-        let new_folder = icon_button("folder-new-symbolic", "Nueva carpeta (Ctrl+Shift+N)");
-        let upload_menu = gtk::gio::Menu::new();
-        upload_menu.append(Some("Subir archivos…"), Some("win.upload-files"));
-        upload_menu.append(Some("Subir carpetas…"), Some("win.upload-folders"));
-        let upload = gtk::MenuButton::builder()
-            .icon_name("document-send-symbolic")
-            .tooltip_text("Subir (o arrastra archivos a la ventana)")
-            .menu_model(&upload_menu)
             .build();
         let busy = gtk::Spinner::builder().visible(false).build();
         let busy_label = gtk::Label::builder()
@@ -166,16 +262,10 @@ impl Layout {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .max_width_chars(28)
             .build();
-        let sort = gtk::DropDown::from_strings(&["Nombre", "Tamaño", "Fecha"]);
-        sort.set_tooltip_text(Some("Ordenar por"));
-
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&title));
         header.pack_start(&back);
-        header.pack_end(&upload);
-        header.pack_end(&new_folder);
         header.pack_end(&search_toggle);
-        header.pack_end(&sort);
         header.pack_end(&busy);
         header.pack_end(&busy_label);
 
@@ -197,11 +287,27 @@ impl Layout {
             .bidirectional()
             .build();
 
-        let paste_banner = adw::Banner::builder().button_label("Pegar aquí").build();
+        let paste_banner = adw::Banner::builder().button_label("Mover aquí").build();
         let trash_banner = adw::Banner::builder()
             .title("Lo que está en la papelera se puede restaurar o borrar para siempre")
             .button_label("Vaciar papelera")
             .build();
+
+        // Cabecera de columnas (como la tabla de la web), ordenable con un clic.
+        let sort_headers = vec![
+            sort_header("Nombre", SortKey::Name, None, 0.0),
+            sort_header("Modificado", SortKey::Modified, Some(DATE_WIDTH), 0.0),
+            sort_header("Tamaño", SortKey::Size, Some(SIZE_WIDTH), 1.0),
+        ];
+        let columns = gtk::Box::builder()
+            .css_classes(["column-headers"])
+            .margin_start(50)
+            .margin_end(12)
+            .spacing(12)
+            .build();
+        for h in &sort_headers {
+            columns.append(&h.button);
+        }
 
         let list_scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -217,10 +323,16 @@ impl Layout {
             .build();
         let content = gtk::Stack::builder()
             .transition_type(gtk::StackTransitionType::Crossfade)
+            .vexpand(true)
             .build();
         content.add_named(&list_scroller, Some(page::LIST));
         content.add_named(empty.widget(), Some(page::EMPTY));
         content.add_named(&loading, Some(page::LOADING));
+
+        let transfers = TransfersPanel::new();
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(&content));
+        overlay.add_overlay(transfers.widget());
 
         let selection_label = gtk::Label::builder().css_classes(["dim-label"]).build();
         let btn_open = labeled_button("document-open-symbolic", "Abrir");
@@ -250,7 +362,9 @@ impl Layout {
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&paste_banner);
         body.append(&trash_banner);
-        body.append(&content);
+        body.append(&columns);
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        body.append(&overlay);
 
         let content_view = adw::ToolbarView::new();
         content_view.add_top_bar(&header);
@@ -265,7 +379,7 @@ impl Layout {
         let split = adw::NavigationSplitView::builder()
             .sidebar(&sidebar_page)
             .content(&content_page)
-            .min_sidebar_width(200.0)
+            .min_sidebar_width(220.0)
             .build();
 
         // Ventana estrecha (móvil o mosaico): barra lateral como página aparte.
@@ -296,20 +410,21 @@ impl Layout {
             status_link,
             split,
             sections,
+            usage,
             content_page,
             back,
             title,
             search_toggle,
             search_bar,
             search_entry,
-            new_folder,
-            upload,
             busy,
             busy_label,
-            sort,
+            columns,
+            sort_headers,
             content,
             list_scroller,
             empty,
+            transfers,
             paste_banner,
             trash_banner,
             action_bar,
@@ -324,22 +439,4 @@ impl Layout {
             btn_delete,
         }
     }
-}
-
-fn gio_menu() -> gtk::gio::Menu {
-    let menu = gtk::gio::Menu::new();
-    let main = gtk::gio::Menu::new();
-    main.append(Some("Recargar"), Some("win.reload"));
-    main.append(
-        Some("Buscar actualización del motor"),
-        Some("win.check-engine"),
-    );
-    menu.append_section(None, &main);
-    let session = gtk::gio::Menu::new();
-    session.append(Some("Cerrar sesión"), Some("win.sign-out"));
-    menu.append_section(None, &session);
-    let about = gtk::gio::Menu::new();
-    about.append(Some("Acerca de Drive Deck"), Some("win.about"));
-    menu.append_section(None, &about);
-    menu
 }

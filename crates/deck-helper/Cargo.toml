@@ -1,0 +1,17 @@
+[package]
+name = "deck-helper"
+description = "Ayudante privilegiado de Drive Deck: solo lee archivos protegidos y los entrega como flujo tar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Sin dependencias a propósito: es el único código que se ejecuta como root.
+
+[[bin]]
+name = "drive-deck-read-helper"
+path = "src/main.rs"
+
+[lints]
+workspace = true

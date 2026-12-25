@@ -4,4 +4,5 @@ pub mod dialogs;
 pub mod file_row;
 pub mod info_page;
 pub mod layout;
+pub mod transfers;
 pub mod window;

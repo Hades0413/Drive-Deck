@@ -25,6 +25,12 @@ pub fn info(path: &RemotePath) -> Vec<String> {
     a
 }
 
+pub fn size(path: &RemotePath) -> Vec<String> {
+    let mut a = v(&["filesystem", "size"]);
+    a.push(path.to_engine());
+    a
+}
+
 pub fn create_folder(parent: &RemotePath, name: &str) -> Vec<String> {
     let mut a = v(&["filesystem", "create-folder"]);
     a.extend([parent.to_engine(), name.to_owned()]);

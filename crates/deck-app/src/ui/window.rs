@@ -1,6 +1,7 @@
 //! Ventana principal: recibe mensajes, lanza casos de uso y refleja el estado.
-//! No sabe cómo se habla con Proton Drive (eso es `DriveService`) ni cómo se
-//! construyen los widgets (eso es `layout`).
+//! No sabe cómo se habla con Proton Drive (eso es `DriveService`), cómo se leen
+//! archivos protegidos (eso es `local`) ni cómo se construyen los widgets (eso
+//! es `layout`).
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -18,13 +19,24 @@ use relm4::gtk::{self, gdk, gio, glib};
 use relm4::typed_view::list::TypedListView;
 use relm4::{Component, ComponentParts, ComponentSender};
 
-use super::dialogs;
+use super::dialogs::{self, ProtectedChoice, TextRequest};
 use super::file_row::FileItem;
 use super::layout::{Layout, page};
+use crate::local;
 use crate::services::Services;
 
 const CACHE_FOLDERS: usize = 48;
 const REPO_URL: &str = "https://github.com/Hades0413/Drive-Deck";
+/// Hasta este tamaño, «Abrir» usa la sesión abierta (rápido); más grande, un
+/// proceso aparte para no bloquear la navegación.
+const QUICK_OPEN_MAX: u64 = 64 * 1024 * 1024;
+/// Acciones del menú que solo valen donde se puede subir.
+const UPLOAD_ACTIONS: [&str; 4] = [
+    "upload-files",
+    "upload-folders",
+    "new-folder",
+    "upload-protected",
+];
 
 /// En qué punto está la app.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +48,15 @@ enum Stage {
     SigningIn { url: Option<String> },
     Failed(String),
     Browsing,
+}
+
+/// Subida ya decidida: lo legible va directo, lo protegido pasa por el ayudante.
+#[derive(Debug, Clone)]
+pub struct UploadPlan {
+    readable: Vec<PathBuf>,
+    protected: Vec<PathBuf>,
+    parent: RemotePath,
+    policy: ConflictPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -50,10 +71,12 @@ pub enum Msg {
     Activate(u32),
     SelectionChanged,
     SearchChanged(String),
-    SortChanged(u32),
+    SortBy(SortKey),
     NewFolder,
     PickUpload { folders: bool },
+    PickProtectedPath,
     Upload(Vec<PathBuf>),
+    StartUpload(UploadPlan),
     OpenSelected,
     DownloadSelected,
     LinkSelected,
@@ -83,6 +106,11 @@ pub enum Cmd {
         path: RemotePath,
         result: DriveResult<Vec<Node>>,
     },
+    Access {
+        parent: RemotePath,
+        readable: Vec<PathBuf>,
+        protected: Vec<PathBuf>,
+    },
     Done {
         id: u64,
         result: DriveResult<Outcome>,
@@ -91,6 +119,7 @@ pub enum Cmd {
         id: u64,
         result: DriveResult<PathBuf>,
     },
+    Usage(DriveResult<u64>),
     EngineUpdate {
         manual: bool,
         result: DriveResult<Option<CliRelease>>,
@@ -112,6 +141,7 @@ pub struct App {
     sort: SortOrder,
     /// Elementos «cortados» a la espera de pegarlos en otra carpeta.
     cut: Vec<RemotePath>,
+    /// Operaciones rápidas en curso (las transferencias van al panel).
     running: Vec<(u64, String)>,
     next_id: u64,
 }
@@ -132,8 +162,9 @@ impl Component for App {
     fn init_root() -> Self::Root {
         adw::ApplicationWindow::builder()
             .title("Drive Deck")
-            .default_width(1040)
-            .default_height(700)
+            .icon_name(crate::APP_ID)
+            .default_width(1100)
+            .default_height(720)
             .width_request(360)
             .height_request(420)
             .build()
@@ -214,6 +245,7 @@ impl Component for App {
             Msg::Reload => {
                 let here = self.location.clone();
                 self.navigate(w, &sender, here, true);
+                self.refresh_usage(&sender);
             }
             Msg::Activate(pos) => {
                 if let Some(item) = w.list.get_visible(pos).map(|i| i.borrow().clone()) {
@@ -229,24 +261,32 @@ impl Component for App {
                 *self.query.borrow_mut() = Query::new(&text);
                 w.list.notify_filter_changed(0);
             }
-            Msg::SortChanged(i) => {
-                self.sort.key = match i {
-                    1 => SortKey::Size,
-                    2 => SortKey::Modified,
-                    _ => SortKey::Name,
+            Msg::SortBy(key) => {
+                self.sort = if self.sort.key == key {
+                    SortOrder {
+                        key,
+                        ascending: !self.sort.ascending,
+                    }
+                } else {
+                    // Nombre A→Z; tamaño y fecha: lo más grande / reciente primero.
+                    SortOrder {
+                        key,
+                        ascending: key == SortKey::Name,
+                    }
                 };
-                // Tamaño y fecha: lo más grande / reciente primero.
-                self.sort.ascending = self.sort.key == SortKey::Name;
                 if let Some(nodes) = self.cache.get(&self.location) {
                     self.fill(w, &nodes);
                 }
             }
             Msg::NewFolder => {
-                let (parent, sender) = (self.location.clone(), sender.clone());
-                let window = self.window.clone();
+                if !self.location.section().accepts_uploads() {
+                    return;
+                }
+                let (parent, sender, window) =
+                    (self.location.clone(), sender.clone(), self.window.clone());
                 relm4::spawn_local(async move {
                     if let Some(name) =
-                        dialogs::ask_name(&window, "Nueva carpeta", "Crear", "").await
+                        dialogs::ask_name(&window, "Carpeta nueva", "Crear", "").await
                     {
                         sender.input(Msg::Run(Action::CreateFolder { parent, name }));
                     }
@@ -261,7 +301,9 @@ impl Component for App {
                     }
                 });
             }
-            Msg::Upload(files) => self.upload(w, &sender, files),
+            Msg::PickProtectedPath => self.pick_protected_path(&sender),
+            Msg::Upload(files) => self.check_access(&sender, files),
+            Msg::StartUpload(plan) => self.start_upload(w, &sender, plan),
             Msg::OpenSelected => {
                 if let [item] = selected(w).as_slice() {
                     self.open(&sender, item);
@@ -296,7 +338,7 @@ impl Component for App {
                 w.list.selection_model.unselect_all();
             }
             Msg::CancelCut => self.cut.clear(),
-            Msg::Paste => self.paste(&sender),
+            Msg::Paste => self.paste(w, &sender),
             Msg::RenameSelected => {
                 if let [item] = selected(w).as_slice() {
                     let (path, initial) = (item.path.clone(), item.node.display_name().to_owned());
@@ -313,13 +355,13 @@ impl Component for App {
             Msg::TrashSelected => {
                 let items: Vec<RemotePath> = selected(w).into_iter().map(|i| i.path).collect();
                 if !items.is_empty() && !self.location.section().is_trash() {
-                    self.run(&sender, Action::Trash(items));
+                    self.run(w, &sender, Action::Trash(items));
                 }
             }
             Msg::RestoreSelected => {
                 let items: Vec<RemotePath> = selected(w).into_iter().map(|i| i.path).collect();
                 if !items.is_empty() {
-                    self.run(&sender, Action::Restore(items));
+                    self.run(w, &sender, Action::Restore(items));
                 }
             }
             Msg::DeleteSelected => {
@@ -327,16 +369,14 @@ impl Component for App {
                 if items.is_empty() || !self.location.section().is_trash() {
                     return;
                 }
-                let body = format!(
-                    "{} se borrará{} de Proton Drive y no se podrá{} recuperar.",
-                    plural(
-                        items.len(),
-                        "El elemento",
-                        &format!("Los {} elementos", items.len())
-                    ),
-                    if items.len() == 1 { "" } else { "n" },
-                    if items.len() == 1 { "" } else { "n" },
-                );
+                let n = items.len();
+                let body = if n == 1 {
+                    "El elemento se borrará de Proton Drive y no se podrá recuperar.".to_owned()
+                } else {
+                    format!(
+                        "Los {n} elementos se borrarán de Proton Drive y no se podrán recuperar."
+                    )
+                };
                 self.confirm_then(
                     &sender,
                     "¿Borrar para siempre?",
@@ -352,7 +392,7 @@ impl Component for App {
                 "Vaciar",
                 Action::EmptyTrash,
             ),
-            Msg::Run(action) => self.run(&sender, action),
+            Msg::Run(action) => self.run(w, &sender, action),
             Msg::CheckEngine { manual } => self.check_engine(&sender, manual),
             Msg::About => self.about(),
         }
@@ -384,31 +424,33 @@ impl Component for App {
                     }
                 }
             }
-            Cmd::Installed(result) => match result {
-                Ok((path, version)) => {
-                    self.drive = Some(Services::engine(&path));
-                    self.engine_path = Some(path);
-                    self.finish_running(u64::MAX);
-                    self.toast(&format!(
-                        "Motor de Proton Drive {version} instalado y verificado"
-                    ));
-                    if self.stage != Stage::Browsing {
-                        self.check_session(&sender);
+            Cmd::Installed(result) => {
+                self.finish_running(u64::MAX);
+                match result {
+                    Ok((path, version)) => {
+                        self.drive = Some(Services::engine(&path));
+                        self.engine_path = Some(path);
+                        self.toast(&format!(
+                            "Motor de Proton Drive {version} instalado y verificado"
+                        ));
+                        if self.stage != Stage::Browsing {
+                            self.check_session(&sender);
+                        }
+                    }
+                    Err(e) => {
+                        if self.stage == Stage::Installing {
+                            self.stage = Stage::NeedsEngine;
+                        }
+                        self.error_toast(&e);
                     }
                 }
-                Err(e) => {
-                    self.finish_running(u64::MAX);
-                    if self.stage == Stage::Installing {
-                        self.stage = Stage::NeedsEngine;
-                    }
-                    self.error_toast(&e);
-                }
-            },
+            }
             Cmd::Session(result) => match result {
                 Ok(true) => {
                     self.stage = Stage::Browsing;
                     let here = self.location.clone();
                     self.navigate(w, &sender, here, true);
+                    self.refresh_usage(&sender);
                     sender.input(Msg::CheckEngine { manual: false });
                 }
                 Ok(false) => self.stage = Stage::SignedOut,
@@ -434,6 +476,7 @@ impl Component for App {
                 self.cache.clear();
                 self.cut.clear();
                 w.list.clear();
+                w.ui.usage.set_label("");
                 self.stage = Stage::SignedOut;
             }
             Cmd::Listed { seq, path, result } => {
@@ -451,8 +494,14 @@ impl Component for App {
                     Err(e) => self.handle_error(&e),
                 }
             }
+            Cmd::Access {
+                parent,
+                readable,
+                protected,
+            } => self.decide_upload(w, &sender, parent, readable, protected),
             Cmd::Done { id, result } => {
                 self.finish_running(id);
+                w.ui.transfers.finish(id, result.as_ref());
                 match result {
                     Ok(outcome) => self.apply(w, &sender, outcome),
                     Err(e) => self.handle_error(&e),
@@ -461,21 +510,17 @@ impl Component for App {
             Cmd::Opened { id, result } => {
                 self.finish_running(id);
                 match result {
-                    Ok(path) => {
-                        let file = gio::File::for_path(&path);
-                        gtk::FileLauncher::new(Some(&file)).launch(
-                            Some(&self.window),
-                            gio::Cancellable::NONE,
-                            |r| {
-                                if let Err(e) = r {
-                                    tracing::warn!("no se pudo abrir: {e}");
-                                }
-                            },
-                        );
-                    }
+                    Ok(path) => launch(&self.window, &path),
                     Err(e) => self.handle_error(&e),
                 }
             }
+            Cmd::Usage(result) => match result {
+                Ok(bytes) => {
+                    w.ui.usage
+                        .set_label(&format!("Mis archivos ocupan {}", format::size(bytes)))
+                }
+                Err(e) => tracing::info!("espacio usado: {e}"),
+            },
             Cmd::EngineUpdate { manual, result } => match result {
                 Ok(Some(release)) => {
                     let toast = adw::Toast::builder()
@@ -591,6 +636,13 @@ impl App {
         });
     }
 
+    fn refresh_usage(&self, sender: &ComponentSender<Self>) {
+        let Some(drive) = self.drive() else { return };
+        sender.oneshot_command(async move {
+            Cmd::Usage(drive.folder_size(&RemotePath::root(Section::MyFiles)).await)
+        });
+    }
+
     /// Va a una carpeta: con caché, al instante; sin ella (o `force`), la pide.
     fn navigate(
         &mut self,
@@ -639,10 +691,17 @@ impl App {
             }));
     }
 
-    /// Lanza una acción en segundo plano y la anota en «en curso».
-    fn run(&mut self, sender: &ComponentSender<Self>, action: Action) {
+    /// Lanza una acción en segundo plano. Las transferencias van al panel; el
+    /// resto, al indicador de la cabecera.
+    fn run(&mut self, w: &Widgets, sender: &ComponentSender<Self>, action: Action) {
         let Some(drive) = self.drive() else { return };
-        let id = self.track(action.progress_label());
+        let id = self.next_id();
+        if action.is_transfer() {
+            w.ui.transfers
+                .start(id, &action.progress_label(), share_target(&action));
+        } else {
+            self.running.push((id, action.progress_label()));
+        }
         sender.oneshot_command(async move {
             Cmd::Done {
                 id,
@@ -667,8 +726,10 @@ impl App {
         });
     }
 
-    fn upload(&mut self, w: &Widgets, sender: &ComponentSender<Self>, files: Vec<PathBuf>) {
-        if self.stage != Stage::Browsing {
+    /// Paso 1 de una subida: qué se puede leer (en segundo plano: una carpeta
+    /// grande se recorre entera).
+    fn check_access(&mut self, sender: &ComponentSender<Self>, files: Vec<PathBuf>) {
+        if self.stage != Stage::Browsing || files.is_empty() {
             return;
         }
         let parent = self.location.clone();
@@ -679,45 +740,170 @@ impl App {
             ));
             return;
         }
-        let existing: std::collections::HashSet<String> = w
-            .list
+        sender.oneshot_command(async move {
+            let (readable, protected) =
+                tokio::task::spawn_blocking(move || local::partition(files))
+                    .await
+                    .unwrap_or_default();
+            Cmd::Access {
+                parent,
+                readable,
+                protected,
+            }
+        });
+    }
+
+    /// Paso 2: repetidos y archivos protegidos.
+    fn decide_upload(
+        &self,
+        w: &Widgets,
+        sender: &ComponentSender<Self>,
+        parent: RemotePath,
+        readable: Vec<PathBuf>,
+        protected: Vec<PathBuf>,
+    ) {
+        let existing: std::collections::HashSet<String> = if parent == self.location {
+            w.list
+                .iter()
+                .filter_map(|i| i.borrow().node.name.clone())
+                .collect()
+        } else {
+            Default::default()
+        };
+        let clashes = readable
             .iter()
-            .filter_map(|i| i.borrow().node.name.clone())
-            .collect();
-        let clashes = files
-            .iter()
+            .chain(&protected)
             .filter(|f| {
                 f.file_name()
                     .is_some_and(|n| existing.contains(&*n.to_string_lossy()))
             })
             .count();
-        if clashes == 0 {
-            self.run(
-                sender,
-                Action::Upload {
-                    files,
-                    parent,
-                    policy: ConflictPolicy::Skip,
-                },
-            );
-            return;
-        }
         let (window, sender) = (self.window.clone(), sender.clone());
         relm4::spawn_local(async move {
-            if let Some(policy) = dialogs::choose_conflict(&window, clashes).await {
-                sender.input(Msg::Run(Action::Upload {
-                    files,
-                    parent,
-                    policy,
-                }));
+            let policy = if clashes == 0 {
+                ConflictPolicy::Skip
+            } else {
+                match dialogs::choose_conflict(&window, clashes).await {
+                    Some(p) => p,
+                    None => return,
+                }
+            };
+            let mut plan = UploadPlan {
+                readable,
+                protected,
+                parent,
+                policy,
+            };
+            if !plan.protected.is_empty() {
+                match dialogs::ask_protected(&window, &plan.protected, !plan.readable.is_empty())
+                    .await
+                {
+                    Some(ProtectedChoice::Elevate) => {}
+                    Some(ProtectedChoice::SkipProtected) => plan.protected.clear(),
+                    None => return,
+                }
+            }
+            if !plan.readable.is_empty() || !plan.protected.is_empty() {
+                sender.input(Msg::StartUpload(plan));
             }
         });
     }
 
-    fn paste(&mut self, sender: &ComponentSender<Self>) {
+    /// Paso 3: preparar lo protegido (contraseña), subir y limpiar.
+    fn start_upload(&mut self, w: &Widgets, sender: &ComponentSender<Self>, plan: UploadPlan) {
+        let Some(drive) = self.drive() else { return };
+        if !plan.protected.is_empty() && !local::helper_available() {
+            self.toast("Para subir archivos protegidos instala Drive Deck desde su paquete .deb");
+            return;
+        }
+        let count = plan.readable.len() + plan.protected.len();
+        let upload = Action::Upload {
+            files: Vec::new(),
+            parent: plan.parent.clone(),
+            policy: plan.policy,
+        };
+        let label = if plan.protected.is_empty() {
+            upload_label(&plan.readable, count)
+        } else {
+            format!("{} (con permisos)", upload_label(&plan.protected, count))
+        };
+        let share = (count == 1)
+            .then(|| plan.readable.first().or(plan.protected.first()))
+            .flatten()
+            .and_then(|p| plan.parent.child(&p.file_name()?.to_string_lossy()).ok());
+        let id = self.next_id();
+        w.ui.transfers.start(id, &label, share);
+        sender.oneshot_command(async move {
+            let result = async {
+                // La copia vive hasta que termina la subida y se borra al soltarla.
+                let staging = if plan.protected.is_empty() {
+                    None
+                } else {
+                    Some(local::stage(&plan.protected).await?)
+                };
+                let mut files = plan.readable;
+                files.extend(staging.iter().flat_map(|s| s.paths.iter().cloned()));
+                let Action::Upload { parent, policy, .. } = upload else {
+                    unreachable!()
+                };
+                let outcome = Action::Upload {
+                    files,
+                    parent,
+                    policy,
+                }
+                .execute(drive.as_ref())
+                .await;
+                drop(staging);
+                outcome
+            }
+            .await;
+            Cmd::Done { id, result }
+        });
+    }
+
+    fn pick_protected_path(&self, sender: &ComponentSender<Self>) {
+        if !self.location.section().accepts_uploads() {
+            return;
+        }
+        let (window, sender) = (self.window.clone(), sender.clone());
+        relm4::spawn_local(async move {
+            let Some(text) = dialogs::ask_text(
+                &window,
+                TextRequest {
+                    heading: "Subir desde una ruta protegida",
+                    body: Some(
+                        "Escribe la ruta completa de un archivo o carpeta que tu usuario no puede abrir \
+                         (por ejemplo, /etc/nginx o /root/notas). Se te pedirá la contraseña del equipo.",
+                    ),
+                    confirm: "Subir",
+                    placeholder: "/ruta/completa",
+                    ..Default::default()
+                },
+            )
+            .await
+            else {
+                return;
+            };
+            let path = PathBuf::from(text);
+            if !path.is_absolute() || !local::exists_privileged(&path) {
+                dialogs::confirm(
+                    &window,
+                    "Ruta no encontrada",
+                    &format!("No existe «{}».", path.display()),
+                    "Entendido",
+                    false,
+                )
+                .await;
+                return;
+            }
+            sender.input(Msg::Upload(vec![path]));
+        });
+    }
+
+    fn paste(&mut self, w: &Widgets, sender: &ComponentSender<Self>) {
         let target = self.location.clone();
         if !target.section().accepts_uploads() {
-            self.toast("Abre la carpeta de destino en «Mis archivos» o «Equipos»");
+            self.toast("Abre la carpeta de destino en «Mis archivos» o «Dispositivos»");
             return;
         }
         if self
@@ -731,13 +917,13 @@ impl App {
         if self
             .cut
             .iter()
-            .any(|p| target.segments().starts_with(p.segments()) && p.section() == target.section())
+            .any(|p| p.section() == target.section() && target.segments().starts_with(p.segments()))
         {
             self.toast("No se puede mover una carpeta dentro de sí misma");
             return;
         }
         let items = std::mem::take(&mut self.cut);
-        self.run(sender, Action::Move { items, target });
+        self.run(w, sender, Action::Move { items, target });
     }
 
     fn link(&self, sender: &ComponentSender<Self>, item: &FileItem) {
@@ -765,24 +951,37 @@ impl App {
         });
     }
 
-    /// Abre un archivo: lo descarga a la caché y lo abre con la app predeterminada.
+    /// Abre un archivo con la app predeterminada. Si ya se descargó en esta
+    /// sesión y no ha cambiado, se abre al instante; si no, se descarga (por la
+    /// sesión abierta si es pequeño).
     fn open(&mut self, sender: &ComponentSender<Self>, item: &FileItem) {
         let (Some(drive), Some(name)) = (self.drive(), item.node.name.clone()) else {
             self.toast("Este archivo no se puede abrir (nombre no disponible)");
             return;
         };
-        let dir = Services::open_cache_dir().join(item.node.uid.replace(['/', '~'], "_"));
-        let path = item.path.clone();
-        let id = self.track(format!("Abriendo «{name}»…"));
+        let dir = Services::open_cache_dir().join(item.node.uid.replace(['/', '~', '='], "_"));
+        let target = dir.join(&name);
+        let cached = std::fs::metadata(&target).ok().map(|m| m.len());
+        if cached.is_some() && cached == item.node.size {
+            launch(&self.window, &target);
+            return;
+        }
+        let (path, size) = (item.path.clone(), item.node.size.unwrap_or(u64::MAX));
+        let id = self.next_id();
+        self.running.push((id, format!("Abriendo «{name}»…")));
         sender.oneshot_command(async move {
             let result = async {
                 tokio::fs::create_dir_all(&dir).await?;
-                let summary = drive
-                    .download(&[path], &dir, ConflictPolicy::Replace)
-                    .await?;
+                let summary = if size <= QUICK_OPEN_MAX {
+                    drive.fetch(&path, &dir).await?
+                } else {
+                    drive
+                        .download(std::slice::from_ref(&path), &dir, ConflictPolicy::Replace)
+                        .await?
+                };
                 match summary.failures.first() {
                     Some(f) => Err(DriveError::Engine(f.error.clone())),
-                    None => Ok(dir.join(&name)),
+                    None => Ok(target),
                 }
             }
             .await;
@@ -818,6 +1017,7 @@ impl App {
         if stale {
             let here = self.location.clone();
             self.navigate(w, sender, here, true);
+            self.refresh_usage(sender);
         }
     }
 
@@ -835,9 +1035,8 @@ impl App {
         }
     }
 
-    fn track(&mut self, label: String) -> u64 {
+    fn next_id(&mut self) -> u64 {
         self.next_id += 1;
-        self.running.push((self.next_id, label));
         self.next_id
     }
 
@@ -903,11 +1102,27 @@ impl App {
         );
         ui.content_page.set_title(title);
         ui.back.set_sensitive(!self.location.is_root());
-        ui.new_folder.set_visible(section.accepts_uploads());
-        ui.upload.set_visible(section.accepts_uploads());
+        for name in UPLOAD_ACTIONS {
+            if let Some(action) = self
+                .window
+                .lookup_action(name)
+                .and_downcast::<gio::SimpleAction>()
+            {
+                action.set_enabled(section.accepts_uploads());
+            }
+        }
+        for h in &ui.sort_headers {
+            let active = h.key == self.sort.key;
+            h.arrow.set_visible(active);
+            h.arrow.set_icon_name(Some(if self.sort.ascending {
+                "pan-up-symbolic"
+            } else {
+                "pan-down-symbolic"
+            }));
+        }
 
         let empty = w.list.is_empty();
-        let filtered_empty = !empty && (0..w.list.len()).all(|i| w.list.get_visible(i).is_none());
+        let filtered_empty = !empty && w.list.get_visible(0).is_none();
         let content = if self.loading && empty {
             page::LOADING
         } else if empty || filtered_empty {
@@ -916,6 +1131,7 @@ impl App {
             page::LIST
         };
         ui.content.set_visible_child_name(content);
+        ui.columns.set_visible(content == page::LIST);
         if content == page::EMPTY {
             let (icon, title, text) = if filtered_empty {
                 (
@@ -929,7 +1145,7 @@ impl App {
                 (
                     "folder-symbolic",
                     "Carpeta vacía",
-                    "Arrastra archivos aquí para subirlos",
+                    "Arrastra archivos y carpetas aquí o usa el botón «Nuevo»",
                 )
             } else {
                 (section.icon(), "No hay nada aquí", "")
@@ -951,13 +1167,14 @@ impl App {
 
         ui.paste_banner.set_revealed(!self.cut.is_empty());
         if !self.cut.is_empty() {
+            let n = self.cut.len();
             ui.paste_banner.set_title(&format!(
                 "{} para mover · abre la carpeta de destino · Esc cancela",
-                plural(
-                    self.cut.len(),
-                    "1 elemento",
-                    &format!("{} elementos", self.cut.len())
-                )
+                if n == 1 {
+                    "1 elemento".to_owned()
+                } else {
+                    format!("{n} elementos")
+                }
             ));
         }
         ui.trash_banner.set_revealed(section.is_trash() && !empty);
@@ -966,18 +1183,22 @@ impl App {
 
     fn render_selection(&self, ui: &Layout, sel: &[FileItem]) {
         let n = sel.len();
-        let in_trash = self.location.section().is_trash();
+        let section = self.location.section();
+        let in_trash = section.is_trash();
         let single_file = n == 1 && !sel[0].node.kind.is_container();
         ui.action_bar.set_revealed(n > 0);
-        ui.selection_label
-            .set_label(&plural(n, "1 seleccionado", &format!("{n} seleccionados")));
+        ui.selection_label.set_label(&if n == 1 {
+            "1 seleccionado".to_owned()
+        } else {
+            format!("{n} seleccionados")
+        });
         ui.btn_restore.set_visible(in_trash);
         ui.btn_delete.set_visible(in_trash);
         ui.btn_open.set_visible(!in_trash && single_file);
         ui.btn_download.set_visible(!in_trash);
         ui.btn_link.set_visible(!in_trash && n == 1);
         ui.btn_cut
-            .set_visible(!in_trash && self.location.section().accepts_uploads());
+            .set_visible(!in_trash && section.accepts_uploads());
         ui.btn_rename.set_visible(!in_trash && n == 1);
         ui.btn_trash.set_visible(!in_trash);
     }
@@ -1038,12 +1259,30 @@ fn selected(w: &Widgets) -> Vec<FileItem> {
         .collect()
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
-    if n == 1 {
-        one.to_owned()
-    } else {
-        many.to_owned()
+/// Elemento remoto que se podrá compartir al terminar (subida de uno solo).
+fn share_target(action: &Action) -> Option<RemotePath> {
+    match action {
+        Action::Upload { files, parent, .. } if files.len() == 1 => {
+            parent.child(&files[0].file_name()?.to_string_lossy()).ok()
+        }
+        _ => None,
     }
+}
+
+fn upload_label(files: &[PathBuf], count: usize) -> String {
+    match (files.first().and_then(|f| f.file_name()), count) {
+        (Some(name), 1) => format!("Subiendo «{}»", name.to_string_lossy()),
+        _ => format!("Subiendo {count} elementos"),
+    }
+}
+
+fn launch(window: &adw::ApplicationWindow, path: &std::path::Path) {
+    let file = gio::File::for_path(path);
+    gtk::FileLauncher::new(Some(&file)).launch(Some(window), gio::Cancellable::NONE, |r| {
+        if let Err(e) = r {
+            tracing::warn!("no se pudo abrir: {e}");
+        }
+    });
 }
 
 fn select_section(ui: &Layout, section: Section) {
@@ -1066,7 +1305,6 @@ fn connect(
     };
     on(&ui.status_button, Msg::StatusAction);
     on(&ui.back, Msg::Up);
-    on(&ui.new_folder, Msg::NewFolder);
     on(&ui.btn_open, Msg::OpenSelected);
     on(&ui.btn_download, Msg::DownloadSelected);
     on(&ui.btn_link, Msg::LinkSelected);
@@ -1075,7 +1313,13 @@ fn connect(
     on(&ui.btn_trash, Msg::TrashSelected);
     on(&ui.btn_restore, Msg::RestoreSelected);
     on(&ui.btn_delete, Msg::DeleteSelected);
+    for h in &ui.sort_headers {
+        on(&h.button, Msg::SortBy(h.key));
+    }
 
+    let s = sender.clone();
+    ui.transfers
+        .connect_share(move |path| s.input(Msg::Run(Action::PublicLink(path))));
     let s = sender.clone();
     ui.paste_banner
         .connect_button_clicked(move |_| s.input(Msg::Paste));
@@ -1095,9 +1339,6 @@ fn connect(
     let s = sender.clone();
     ui.search_entry
         .connect_search_changed(move |e| s.input(Msg::SearchChanged(e.text().into())));
-    let s = sender.clone();
-    ui.sort
-        .connect_selected_notify(move |d| s.input(Msg::SortChanged(d.selected())));
     let s = sender.clone();
     list.view
         .connect_activate(move |_, pos| s.input(Msg::Activate(pos)));
@@ -1125,24 +1366,26 @@ fn connect(
     ui.content.add_controller(drop);
 
     // Acciones de ventana (menús) con su atajo global.
-    let global: [(&str, Msg, &[&str]); 13] = [
+    let global: [(&str, Msg, &[&str]); 15] = [
         (
             "upload-files",
             Msg::PickUpload { folders: false },
             &["<Control>u"],
         ),
         ("upload-folders", Msg::PickUpload { folders: true }, &[]),
+        ("upload-protected", Msg::PickProtectedPath, &[]),
+        ("new-folder", Msg::NewFolder, &["<Control><Shift>n"]),
         ("reload", Msg::Reload, &["F5", "<Control>r"]),
         ("check-engine", Msg::CheckEngine { manual: true }, &[]),
         ("sign-out", Msg::SignOut, &[]),
         ("about", Msg::About, &[]),
-        ("new-folder", Msg::NewFolder, &["<Control><Shift>n"]),
         ("up", Msg::Up, &["<Alt>Up"]),
         ("download", Msg::DownloadSelected, &["<Control>s"]),
         ("rename", Msg::RenameSelected, &[]),
         ("trash", Msg::TrashSelected, &[]),
         ("cut", Msg::CutSelected, &[]),
         ("paste", Msg::Paste, &[]),
+        ("cancel-cut", Msg::CancelCut, &[]),
     ];
     let app = relm4::main_application();
     for (name, msg, accels) in global {
@@ -1154,10 +1397,6 @@ fn connect(
             app.set_accels_for_action(&format!("win.{name}"), accels);
         }
     }
-    let cancel = gio::SimpleAction::new("cancel-cut", None);
-    let s = sender.clone();
-    cancel.connect_activate(move |_, _| s.input(Msg::CancelCut));
-    window.add_action(&cancel);
     let search = ui.search_toggle.clone();
     let find = gio::SimpleAction::new("find", None);
     find.connect_activate(move |_, _| search.set_active(!search.is_active()));

@@ -295,6 +295,9 @@ pub(crate) mod tests {
         async fn list(&self, _: &RemotePath) -> DriveResult<Vec<Node>> {
             Ok(vec![])
         }
+        async fn folder_size(&self, _: &RemotePath) -> DriveResult<u64> {
+            Ok(0)
+        }
     }
 
     #[async_trait]

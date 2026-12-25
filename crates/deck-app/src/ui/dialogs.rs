@@ -3,35 +3,114 @@
 use relm4::adw::{self, prelude::*};
 use relm4::gtk::{self, gio};
 
-/// Pide un nombre. `None` si se cancela o se deja igual.
-pub async fn ask_name(
-    parent: &impl IsA<gtk::Widget>,
-    heading: &str,
-    confirm: &str,
-    initial: &str,
-) -> Option<String> {
+/// Petición de texto: título, explicación opcional, botón y valor inicial.
+#[derive(Debug, Default)]
+pub struct TextRequest<'a> {
+    pub heading: &'a str,
+    pub body: Option<&'a str>,
+    pub confirm: &'a str,
+    pub initial: &'a str,
+    pub placeholder: &'a str,
+    /// Selecciona el nombre sin la extensión (para renombrar).
+    pub select_stem: bool,
+}
+
+/// Pide un texto. `None` si se cancela, queda vacío o no cambia.
+pub async fn ask_text(parent: &impl IsA<gtk::Widget>, req: TextRequest<'_>) -> Option<String> {
     let entry = gtk::Entry::builder()
-        .text(initial)
+        .text(req.initial)
+        .placeholder_text(req.placeholder)
         .activates_default(true)
         .build();
-    let dialog = adw::AlertDialog::new(Some(heading), None);
-    dialog.add_responses(&[("cancel", "Cancelar"), ("ok", confirm)]);
+    let dialog = adw::AlertDialog::new(Some(req.heading), req.body);
+    dialog.add_responses(&[("cancel", "Cancelar"), ("ok", req.confirm)]);
     dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("ok"));
     dialog.set_close_response("cancel");
     dialog.set_extra_child(Some(&entry));
-    // Selecciona el nombre sin la extensión, como hacen los exploradores.
-    let stem = initial
-        .rfind('.')
-        .filter(|&i| i > 0)
-        .unwrap_or(initial.len());
+    let stem = if req.select_stem {
+        req.initial
+            .rfind('.')
+            .filter(|&i| i > 0)
+            .unwrap_or(req.initial.len())
+    } else {
+        req.initial.len()
+    };
     entry.connect_realize(move |e| {
         e.grab_focus();
         e.select_region(0, i32::try_from(stem).unwrap_or(-1));
     });
     let response = dialog.choose_future(Some(parent)).await;
     let text = entry.text().trim().to_owned();
-    (response == "ok" && !text.is_empty() && text != initial).then_some(text)
+    (response == "ok" && !text.is_empty() && text != req.initial).then_some(text)
+}
+
+/// Pide un nombre (carpeta nueva o renombrar).
+pub async fn ask_name(
+    parent: &impl IsA<gtk::Widget>,
+    heading: &str,
+    confirm: &str,
+    initial: &str,
+) -> Option<String> {
+    ask_text(
+        parent,
+        TextRequest {
+            heading,
+            confirm,
+            initial,
+            select_stem: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Qué hacer con elementos que el usuario no puede leer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedChoice {
+    /// Pedir la contraseña y subir todo.
+    Elevate,
+    /// Subir solo lo que se puede leer.
+    SkipProtected,
+}
+
+pub async fn ask_protected(
+    parent: &impl IsA<gtk::Widget>,
+    protected: &[std::path::PathBuf],
+    has_readable: bool,
+) -> Option<ProtectedChoice> {
+    let mut names: Vec<String> = protected
+        .iter()
+        .take(4)
+        .map(|p| format!("• {}", p.display()))
+        .collect();
+    if protected.len() > 4 {
+        names.push(format!("• y {} más", protected.len() - 4));
+    }
+    let body = format!(
+        "{}\n\n{}\n\nDrive Deck puede leerlos con permiso de administrador: se te pedirá la contraseña \
+         del equipo, solo se leen (no se modifica nada) y la copia temporal se borra al terminar.",
+        if protected.len() == 1 {
+            "Este elemento está protegido y tu usuario no puede leerlo:"
+        } else {
+            "Estos elementos están protegidos y tu usuario no puede leerlos:"
+        },
+        names.join("\n")
+    );
+    let dialog = adw::AlertDialog::new(Some("Archivos protegidos"), Some(&body));
+    dialog.add_response("cancel", "Cancelar");
+    if has_readable {
+        dialog.add_response("skip", "Subir solo el resto");
+    }
+    dialog.add_response("elevate", "Usar contraseña");
+    dialog.set_response_appearance("elevate", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("elevate"));
+    dialog.set_close_response("cancel");
+    match dialog.choose_future(Some(parent)).await.as_str() {
+        "elevate" => Some(ProtectedChoice::Elevate),
+        "skip" => Some(ProtectedChoice::SkipProtected),
+        _ => None,
+    }
 }
 
 /// Pide confirmación. `destructive` pinta el botón en rojo.
