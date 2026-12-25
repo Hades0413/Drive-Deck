@@ -152,6 +152,89 @@ pub fn find_public_url(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Estado de compartición (`sharing status` / `set-url`). El formato de
+/// miembros e invitaciones no está documentado: se buscan los campos por
+/// nombre (correo y rol) para tolerar cambios.
+pub fn share_status(v: &serde_json::Value) -> deck_core::ShareStatus {
+    use deck_core::{Member, PublicLink, Role, Secret, ShareStatus};
+    let link = v.get("urlAccess").filter(|u| u.is_object()).and_then(|u| {
+        Some(PublicLink {
+            url: u.get("url")?.as_str()?.to_owned(),
+            role: Role::from_engine(u.get("role").and_then(|r| r.as_str()).unwrap_or("viewer")),
+            password: u
+                .get("customPassword")
+                .and_then(|p| p.as_str())
+                .filter(|p| !p.is_empty())
+                .map(Secret::new),
+            expires: u
+                .get("expirationTime")
+                .and_then(|e| e.as_str())
+                .map(|e| e.chars().take(10).collect()),
+            downloads: u
+                .get("numberOfInitializedDownloads")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        })
+    });
+    let mut members = Vec::new();
+    for (key, pending) in [
+        ("members", false),
+        ("protonInvitations", true),
+        ("nonProtonInvitations", true),
+    ] {
+        for m in v.get(key).and_then(|a| a.as_array()).into_iter().flatten() {
+            if let Some(email) = person_email(m) {
+                members.push(Member {
+                    email,
+                    role: Role::from_engine(m.get("role").and_then(|r| r.as_str()).unwrap_or("")),
+                    pending,
+                });
+            }
+        }
+    }
+    ShareStatus { link, members }
+}
+
+/// Correo de la persona invitada o con acceso (no el de quien invitó).
+fn person_email(m: &serde_json::Value) -> Option<String> {
+    let obj = m.as_object()?;
+    const SKIP: [&str; 4] = ["inviter", "creator", "addedby", "author"];
+    obj.iter()
+        .filter(|(k, _)| {
+            let k = k.to_lowercase();
+            k.contains("email") && !SKIP.iter().any(|s| k.contains(s))
+        })
+        .find_map(|(_, v)| v.as_str().map(str::to_owned))
+}
+
+/// Invitaciones recibidas (`invitation list`), con los campos que haya.
+pub fn invitations(v: &serde_json::Value) -> Vec<deck_core::Invitation> {
+    let text = |o: &serde_json::Value, keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| o.pointer(k).and_then(|x| x.as_str()).map(str::to_owned))
+    };
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            Some(deck_core::Invitation {
+                uid: text(i, &["/uid", "/invitationUid", "/invitation/uid"])?,
+                name: text(
+                    i,
+                    &["/node/name/value", "/name/value", "/nodeName", "/name"],
+                ),
+                from: text(
+                    i,
+                    &["/inviterEmail", "/invitation/inviterEmail", "/addedByEmail"],
+                ),
+                role: deck_core::Role::from_engine(
+                    &text(i, &["/role", "/invitation/role"]).unwrap_or_default(),
+                ),
+            })
+        })
+        .collect()
+}
+
 /// Primera línea `{"signInUrl": …}` de `auth login --json`.
 pub fn sign_in_url(line: &str) -> Option<String> {
     #[derive(Deserialize)]
@@ -237,5 +320,41 @@ mod tests {
         );
         assert_eq!(sign_in_url(r#"{"signInUrl":"javascript:alert(1)"}"#), None);
         assert_eq!(sign_in_url("Authentication successful"), None);
+    }
+
+    #[test]
+    fn parses_share_status() {
+        let v: serde_json::Value = serde_json::from_str(r#"{
+            "protonInvitations":[{"uid":"i1","inviteeEmail":"ana@example.com","inviterEmail":"yo@example.com","role":"editor"}],
+            "nonProtonInvitations":[],
+            "members":[{"uid":"m1","email":"luis@example.org","role":"viewer","addedByEmail":"yo@example.com"}],
+            "urlAccess":{"uid":"u","role":"viewer","url":"https://drive.proton.me/urls/AB#cd",
+                "customPassword":"abcdefgh","expirationTime":"2027-01-10T00:00:00.000Z",
+                "numberOfInitializedDownloads":3,"creatorEmail":"yo@example.com"},
+            "editorsCanShare":false}"#).unwrap();
+        let s = share_status(&v);
+        let link = s.link.unwrap();
+        assert_eq!(link.url, "https://drive.proton.me/urls/AB#cd");
+        assert_eq!(link.password.unwrap().expose(), "abcdefgh");
+        assert_eq!(link.expires.as_deref(), Some("2027-01-10"));
+        assert_eq!(link.downloads, 3);
+        assert_eq!(s.members.len(), 2);
+        assert_eq!(s.members[0].email, "luis@example.org");
+        assert!(!s.members[0].pending);
+        assert_eq!(s.members[1].email, "ana@example.com");
+        assert_eq!(s.members[1].role, deck_core::Role::Editor);
+        assert!(s.members[1].pending);
+        // Sin enlace ni miembros.
+        let empty = share_status(&serde_json::json!({"members":[],"urlAccess":null}));
+        assert!(empty.link.is_none() && empty.members.is_empty());
+    }
+
+    #[test]
+    fn parses_invitations_leniently() {
+        let v = serde_json::json!([{"uid":"inv-1","node":{"name":{"value":"Proyecto"}},"inviterEmail":"ana@example.com","role":"editor"},{"sin":"uid"}]);
+        let list = invitations(&v);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name.as_deref(), Some("Proyecto"));
+        assert_eq!(list[0].from.as_deref(), Some("ana@example.com"));
     }
 }

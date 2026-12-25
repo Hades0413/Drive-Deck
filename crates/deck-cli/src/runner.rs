@@ -71,7 +71,8 @@ impl Runner {
             .acquire()
             .await
             .map_err(|_| DriveError::Engine("cerrando".into()))?;
-        tracing::debug!(?args, "proton-drive");
+        refuse_sensitive(args)?;
+        tracing::debug!(args = ?crate::args::redacted(args), "proton-drive");
         let out = tokio::time::timeout(timeout, self.command(args).output())
             .await
             .map_err(|_| DriveError::Timeout)?
@@ -96,7 +97,8 @@ impl Runner {
             .acquire()
             .await
             .map_err(|_| DriveError::Engine("cerrando".into()))?;
-        tracing::debug!(?args, "proton-drive (transferencia)");
+        refuse_sensitive(args)?;
+        tracing::debug!(args = ?crate::args::redacted(args), "proton-drive (transferencia)");
         let child = self
             .command(args)
             .stdout(Stdio::piped())
@@ -198,6 +200,18 @@ impl Runner {
     }
 }
 
+/// Una contraseña nunca va como argumento de un proceso (la vería cualquiera
+/// con `ps`): esas órdenes solo pasan por la entrada del shell del CLI.
+fn refuse_sensitive(args: &[String]) -> DriveResult<()> {
+    if crate::args::is_sensitive(args) {
+        Err(DriveError::Invalid(
+            "esta operación solo se envía por la sesión segura del CLI".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn spawn_error(e: std::io::Error) -> DriveError {
     match e.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
@@ -281,6 +295,18 @@ mod tests {
         assert_eq!(out.stdout.trim(), "{}");
         assert!(seen.load(Ordering::Relaxed) >= 200_000, "{seen:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn never_passes_passwords_as_arguments() {
+        let r = Runner::new("/bin/echo".into());
+        let args: Vec<String> = ["sharing", "set-url", "--password", "x", "/my-files/a"]
+            .map(String::from)
+            .to_vec();
+        assert!(matches!(
+            r.run(&args, timeouts::QUICK).await,
+            Err(DriveError::Invalid(_))
+        ));
     }
 
     #[tokio::test]

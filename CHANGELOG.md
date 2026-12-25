@@ -3,6 +3,29 @@
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y
 [versionado semántico](https://semver.org/lang/es/).
 
+## [0.4.0] - 2026-12-25
+
+### Añadido
+
+- Diálogo **Compartir**: enlace público de lector o editor con contraseña y caducidad
+  opcionales; invitar por correo con permiso y mensaje; ver quién tiene acceso (también las
+  invitaciones pendientes) y quitarlo.
+- Invitaciones recibidas: aviso en «Compartido conmigo» para aceptarlas o rechazarlas.
+- **Copiar** elementos (`Ctrl+C` y `Ctrl+V` en la carpeta de destino), también entre secciones.
+- Sección **Álbumes**: verlos, crear, borrar y añadir fotos desde «Fotos».
+
+### Cambiado
+
+- «Copiar enlace» de un elemento ya compartido ya no reconfigura el enlace (conserva su
+  contraseña y caducidad).
+- Las acciones secundarias de la barra (mover, copiar, renombrar) son botones de icono con
+  descripción, para que quepa en ventanas estrechas.
+
+### Seguridad
+
+- Las contraseñas de enlace solo viajan por la entrada de la sesión del CLI, nunca como
+  argumento de un proceso, y se tapan en los registros.
+
 ## [0.3.0] - 2026-12-25
 
 ### Añadido

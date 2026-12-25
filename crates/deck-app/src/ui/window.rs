@@ -12,8 +12,8 @@ use std::sync::Arc;
 use deck_cli::{CliInstaller, CliRelease};
 use deck_core::listing::{self, Query, SortKey, SortOrder};
 use deck_core::{
-    Action, ConflictPolicy, DriveError, DriveResult, DriveService, ListingCache, Node, Outcome,
-    Refresh, RemotePath, Section, TransferWatch, format,
+    Action, ConflictPolicy, DriveError, DriveResult, DriveService, Invitation, ListingCache, Node,
+    Outcome, Refresh, RemotePath, Section, ShareStatus, TransferWatch, format,
 };
 use relm4::adw::{self, prelude::*};
 use relm4::gtk::{self, gdk, gio, glib};
@@ -22,8 +22,10 @@ use relm4::{Component, ComponentParts, ComponentSender};
 
 use super::dialogs::{self, ProtectedChoice, TextRequest};
 use super::file_row::FileItem;
+use super::invitations;
 use super::layout::{Layout, page};
 use super::preview;
+use super::share::{self, ShareCommand};
 use crate::local;
 use crate::services::Services;
 use crate::settings::Settings;
@@ -95,6 +97,12 @@ pub enum Msg {
     OpenSelected,
     DownloadSelected,
     LinkSelected,
+    /// Orden del diálogo «Compartir» sobre un elemento.
+    Share(RemotePath, ShareCommand),
+    ShowInvitations,
+    NewAlbum,
+    AddToAlbumSelected,
+    CopySelected,
     CutSelected,
     CancelCut,
     Paste,
@@ -124,6 +132,16 @@ pub enum Msg {
 #[derive(Debug)]
 pub enum Cmd {
     InstallProgress(u64, Option<u64>),
+    ShareStatus {
+        path: RemotePath,
+        name: String,
+        result: DriveResult<ShareStatus>,
+    },
+    Invitations(DriveResult<Vec<Invitation>>),
+    AlbumsForAdd {
+        photos: Vec<RemotePath>,
+        result: DriveResult<Vec<Node>>,
+    },
     Installed(DriveResult<(PathBuf, String)>),
     Session(DriveResult<bool>),
     SignInUrl(String),
@@ -187,8 +205,12 @@ pub struct App {
     loading: bool,
     query: Rc<RefCell<Query>>,
     sort: SortOrder,
-    /// Elementos «cortados» a la espera de pegarlos en otra carpeta.
+    /// Elementos cortados o copiados a la espera de pegarlos en otra carpeta.
     cut: Vec<RemotePath>,
+    /// Lo que espera en `cut` se copia (si no, se mueve).
+    copying: bool,
+    /// Invitaciones recibidas pendientes de responder.
+    invitations: Vec<Invitation>,
     /// Operaciones rápidas en curso (las transferencias van al panel).
     running: Vec<(u64, String)>,
     next_id: u64,
@@ -267,6 +289,8 @@ impl Component for App {
             query,
             sort: SortOrder::default(),
             cut: Vec::new(),
+            copying: false,
+            invitations: Vec::new(),
             running: Vec::new(),
             next_id: 0,
             cancels: HashMap::new(),
@@ -408,12 +432,57 @@ impl Component for App {
             }
             Msg::LinkSelected => {
                 if let [item] = selected(w).as_slice() {
-                    self.link(&sender, item);
+                    self.share(&sender, item);
                 }
             }
-            Msg::CutSelected => {
-                self.cut = selected(w).into_iter().map(|i| i.path).collect();
-                w.list.selection_model.unselect_all();
+            Msg::CutSelected | Msg::CopySelected => {
+                let copying = matches!(msg, Msg::CopySelected);
+                let section = self.location.section();
+                let allowed = if copying {
+                    section.allows_copy_from()
+                } else {
+                    section.accepts_uploads()
+                };
+                let items: Vec<RemotePath> = selected(w).into_iter().map(|i| i.path).collect();
+                if allowed && !items.is_empty() {
+                    self.cut = items;
+                    self.copying = copying;
+                    w.list.selection_model.unselect_all();
+                }
+            }
+            Msg::Share(path, command) => self.share_command(&sender, path, command),
+            Msg::ShowInvitations => {
+                let s = sender.clone();
+                invitations::show(&self.window, &self.invitations, move |answer| {
+                    s.input(Msg::Run(match answer {
+                        invitations::Answer::Accept(uid) => Action::AcceptInvitation(uid),
+                        invitations::Answer::Reject(uid) => Action::RejectInvitation(uid),
+                    }));
+                });
+            }
+            Msg::NewAlbum => {
+                let (sender, window) = (sender.clone(), self.window.clone());
+                relm4::spawn_local(async move {
+                    if let Some(name) = dialogs::ask_name(&window, "Álbum nuevo", "Crear", "").await
+                    {
+                        sender.input(Msg::Run(Action::CreateAlbum(name)));
+                    }
+                });
+            }
+            Msg::AddToAlbumSelected => {
+                let photos: Vec<RemotePath> = selected(w)
+                    .into_iter()
+                    .filter(|i| !i.node.kind.is_container())
+                    .map(|i| i.path)
+                    .collect();
+                let Some(drive) = self.drive() else { return };
+                if photos.is_empty() || self.location.section() != Section::Photos {
+                    return;
+                }
+                sender.oneshot_command(async move {
+                    let result = drive.list(&RemotePath::root(Section::Albums)).await;
+                    Cmd::AlbumsForAdd { photos, result }
+                });
             }
             Msg::CancelCut => self.cut.clear(),
             Msg::Paste => self.paste(w, &sender),
@@ -428,6 +497,21 @@ impl Component for App {
                             sender.input(Msg::Run(Action::Rename { path, new_name }));
                         }
                     });
+                }
+            }
+            Msg::TrashSelected if self.location.section() == Section::Albums => {
+                // En «Álbumes» se borra el álbum (las fotos siguen en «Fotos»).
+                if let [item] = selected(w).as_slice()
+                    && self.location.is_root()
+                {
+                    let name = item.node.display_name().to_owned();
+                    self.confirm_then(
+                        &sender,
+                        "¿Borrar el álbum?",
+                        format!("Se borrará el álbum «{name}». Las fotos siguen en «Fotos»."),
+                        "Borrar",
+                        Action::DeleteAlbum(item.path.clone()),
+                    );
                 }
             }
             Msg::TrashSelected => {
@@ -576,6 +660,46 @@ impl Component for App {
                     }
                 }
             }
+            Cmd::ShareStatus { path, name, result } => match result {
+                Ok(status) => {
+                    let s = sender.clone();
+                    share::show(&self.window, &name, &status, move |command| {
+                        s.input(Msg::Share(path.clone(), command));
+                    });
+                }
+                Err(e) => self.handle_error(&e),
+            },
+            Cmd::Invitations(result) => match result {
+                Ok(list) => {
+                    let new = list.len() > self.invitations.len();
+                    self.invitations = list;
+                    if new && self.location.section() != Section::SharedWithMe {
+                        self.toast("Tienes invitaciones nuevas en «Compartido conmigo»");
+                    }
+                }
+                // No es crítico: se reintenta la próxima vez.
+                Err(e) => tracing::debug!("invitaciones: {e}"),
+            },
+            Cmd::AlbumsForAdd { photos, result } => match result {
+                Ok(albums) if albums.is_empty() => {
+                    self.toast("Aún no tienes álbumes: crea uno en «Álbumes»");
+                }
+                Ok(albums) => {
+                    let names: Vec<String> =
+                        albums.iter().map(|a| a.display_name().to_owned()).collect();
+                    let (window, sender) = (self.window.clone(), sender.clone());
+                    relm4::spawn_local(async move {
+                        let heading = "¿A qué álbum?";
+                        if let Some(i) =
+                            dialogs::choose_item(&window, heading, "Añadir", &names).await
+                            && let Ok(album) = RemotePath::root(Section::Albums).child(&names[i])
+                        {
+                            sender.input(Msg::Run(Action::AddToAlbum { album, photos }));
+                        }
+                    });
+                }
+                Err(e) => self.handle_error(&e),
+            },
             Cmd::Session(result) => {
                 let optimistic = std::mem::take(&mut self.connecting);
                 match result {
@@ -585,6 +709,7 @@ impl Component for App {
                         self.navigate(w, &sender, here, true);
                         self.flush_pending_upload(w, &sender);
                         self.refresh_usage(&sender);
+                        self.check_invitations(&sender);
                         sender.input(Msg::CheckEngine { manual: false });
                     }
                     Ok(false) => self.forget_account(w),
@@ -1249,32 +1374,66 @@ impl App {
             return;
         }
         let items = std::mem::take(&mut self.cut);
-        self.run(w, sender, Action::Move { items, target });
+        let action = if std::mem::take(&mut self.copying) {
+            Action::Copy { items, target }
+        } else {
+            Action::Move { items, target }
+        };
+        self.run(w, sender, action);
     }
 
-    fn link(&self, sender: &ComponentSender<Self>, item: &FileItem) {
-        let path = item.path.clone();
-        if !item.node.shared_by_link {
-            sender.input(Msg::Run(Action::PublicLink(path)));
-            return;
-        }
-        let (window, sender) = (self.window.clone(), sender.clone());
-        relm4::spawn_local(async move {
-            let dialog = adw::AlertDialog::new(
-                Some("Enlace público"),
-                Some("Este elemento ya tiene un enlace público."),
-            );
-            dialog.add_responses(&[("remove", "Quitar enlace"), ("copy", "Copiar enlace")]);
-            dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
-            dialog.set_response_appearance("copy", adw::ResponseAppearance::Suggested);
-            dialog.set_default_response(Some("copy"));
-            dialog.set_close_response("close");
-            match dialog.choose_future(Some(&window)).await.as_str() {
-                "copy" => sender.input(Msg::Run(Action::PublicLink(path))),
-                "remove" => sender.input(Msg::Run(Action::RemovePublicLink(path))),
-                _ => {}
-            }
+    /// Abre «Compartir» con el estado actual del elemento.
+    fn share(&self, sender: &ComponentSender<Self>, item: &FileItem) {
+        let Some(drive) = self.drive() else { return };
+        let (path, name) = (item.path.clone(), item.node.display_name().to_owned());
+        sender.oneshot_command(async move {
+            let result = drive.share_status(&path).await;
+            Cmd::ShareStatus { path, name, result }
         });
+    }
+
+    fn share_command(
+        &mut self,
+        sender: &ComponentSender<Self>,
+        path: RemotePath,
+        command: ShareCommand,
+    ) {
+        let action = match command {
+            ShareCommand::CopyLink(url) => {
+                self.window.clipboard().set_text(&url);
+                self.toast("Enlace copiado al portapapeles");
+                return;
+            }
+            ShareCommand::SaveLink(settings) => Action::SetLink { path, settings },
+            ShareCommand::RemoveLink => Action::RemovePublicLink(path),
+            ShareCommand::Invite {
+                emails,
+                role,
+                message,
+            } => Action::Invite {
+                path,
+                emails,
+                role,
+                message,
+            },
+            ShareCommand::RemoveMember(email) => {
+                self.confirm_then(
+                    sender,
+                    "¿Quitar el acceso?",
+                    format!("{email} dejará de poder abrirlo."),
+                    "Quitar",
+                    Action::RemoveMember { path, email },
+                );
+                return;
+            }
+        };
+        sender.input(Msg::Run(action));
+    }
+
+    /// Invitaciones recibidas (barato: va por la sesión del CLI).
+    fn check_invitations(&self, sender: &ComponentSender<Self>) {
+        let Some(drive) = self.drive() else { return };
+        sender.oneshot_command(async move { Cmd::Invitations(drive.invitations().await) });
     }
 
     /// Abre un archivo con la app predeterminada.
@@ -1636,6 +1795,18 @@ impl App {
                 )
             } else if section.is_trash() {
                 ("user-trash-symbolic", "La papelera está vacía", "")
+            } else if section == Section::SharedWithMe && self.location.is_root() {
+                (
+                    section.icon(),
+                    "Nadie ha compartido nada contigo",
+                    "Lo que otras personas compartan contigo aparecerá aquí",
+                )
+            } else if section == Section::Albums && self.location.is_root() {
+                (
+                    section.icon(),
+                    "Aún no tienes álbumes",
+                    "Crea uno con «Nuevo» › «Álbum nuevo»",
+                )
             } else if section.accepts_uploads() {
                 (
                     "folder-symbolic",
@@ -1666,8 +1837,14 @@ impl App {
         ui.paste_banner.set_revealed(!self.cut.is_empty());
         if !self.cut.is_empty() {
             let n = self.cut.len();
+            let (verb, button) = if self.copying {
+                ("copiar", "Copiar aquí")
+            } else {
+                ("mover", "Mover aquí")
+            };
+            ui.paste_banner.set_button_label(Some(button));
             ui.paste_banner.set_title(&format!(
-                "{} para mover · abre la carpeta de destino · Esc cancela",
+                "{} para {verb} · abre la carpeta de destino · Esc cancela",
                 if n == 1 {
                     "1 elemento".to_owned()
                 } else {
@@ -1676,6 +1853,16 @@ impl App {
             ));
         }
         ui.trash_banner.set_revealed(section.is_trash() && !empty);
+        let invited = self.invitations.len();
+        ui.invite_banner
+            .set_revealed(section == Section::SharedWithMe && invited > 0);
+        if invited > 0 {
+            ui.invite_banner.set_title(&if invited == 1 {
+                "Tienes 1 invitación pendiente".to_owned()
+            } else {
+                format!("Tienes {invited} invitaciones pendientes")
+            });
+        }
         self.render_selection(ui, &selected(w));
     }
 
@@ -1690,17 +1877,30 @@ impl App {
         } else {
             format!("{n} seleccionados")
         });
+        // Los álbumes solo se ven y se borran (sus fotos se gestionan en «Fotos»).
+        let albums = section == Section::Albums;
+        let normal = !in_trash && !albums;
         ui.btn_restore.set_visible(in_trash);
         ui.btn_delete.set_visible(in_trash);
-        ui.btn_open.set_visible(!in_trash && single_file);
+        ui.btn_open.set_visible(normal && single_file);
         ui.btn_preview
-            .set_visible(!in_trash && n == 1 && preview::kind_of(&sel[0].node).is_some());
-        ui.btn_download.set_visible(!in_trash);
-        ui.btn_link.set_visible(!in_trash && n == 1);
-        ui.btn_cut
-            .set_visible(!in_trash && section.accepts_uploads());
-        ui.btn_rename.set_visible(!in_trash && n == 1);
-        ui.btn_trash.set_visible(!in_trash);
+            .set_visible(normal && n == 1 && preview::kind_of(&sel[0].node).is_some());
+        ui.btn_download.set_visible(normal);
+        ui.btn_link.set_visible(normal && n == 1);
+        ui.btn_cut.set_visible(normal && section.accepts_uploads());
+        ui.btn_copy
+            .set_visible(normal && section.allows_copy_from());
+        ui.btn_album.set_visible(
+            section == Section::Photos && sel.iter().any(|i| !i.node.kind.is_container()),
+        );
+        ui.btn_rename.set_visible(normal && n == 1);
+        ui.btn_trash
+            .set_visible(normal || (albums && n == 1 && self.location.is_root()));
+        ui.btn_trash.set_tooltip_text(Some(if albums {
+            "Borrar el álbum"
+        } else {
+            "Mover a la papelera (Supr)"
+        }));
     }
 
     fn render_status(&self, ui: &Layout) {
@@ -1823,6 +2023,8 @@ fn connect(
     on(&ui.btn_download, Msg::DownloadSelected);
     on(&ui.btn_link, Msg::LinkSelected);
     on(&ui.btn_cut, Msg::CutSelected);
+    on(&ui.btn_copy, Msg::CopySelected);
+    on(&ui.btn_album, Msg::AddToAlbumSelected);
     on(&ui.btn_rename, Msg::RenameSelected);
     on(&ui.btn_trash, Msg::TrashSelected);
     on(&ui.btn_restore, Msg::RestoreSelected);
@@ -1840,6 +2042,9 @@ fn connect(
     let s = sender.clone();
     ui.paste_banner
         .connect_button_clicked(move |_| s.input(Msg::Paste));
+    let s = sender.clone();
+    ui.invite_banner
+        .connect_button_clicked(move |_| s.input(Msg::ShowInvitations));
     let s = sender.clone();
     ui.trash_banner
         .connect_button_clicked(move |_| s.input(Msg::EmptyTrash));
@@ -1883,7 +2088,7 @@ fn connect(
     ui.content.add_controller(drop);
 
     // Acciones de ventana (menús) con su atajo global.
-    let global: [(&str, Msg, &[&str]); 17] = [
+    let global: [(&str, Msg, &[&str]); 19] = [
         ("preferences", Msg::Preferences, &["<Control>comma"]),
         ("preview", Msg::PreviewSelected, &[]),
         (
@@ -1903,6 +2108,8 @@ fn connect(
         ("rename", Msg::RenameSelected, &[]),
         ("trash", Msg::TrashSelected, &[]),
         ("cut", Msg::CutSelected, &[]),
+        ("copy", Msg::CopySelected, &[]),
+        ("new-album", Msg::NewAlbum, &[]),
         ("paste", Msg::Paste, &[]),
         ("cancel-cut", Msg::CancelCut, &[]),
     ];
@@ -1929,6 +2136,7 @@ fn connect(
         ("F2", "win.rename"),
         ("Delete", "win.trash"),
         ("<Control>x", "win.cut"),
+        ("<Control>c", "win.copy"),
         ("<Control>v", "win.paste"),
         ("Escape", "win.cancel-cut"),
         ("BackSpace", "win.up"),

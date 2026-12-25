@@ -65,6 +65,27 @@ pub async fn ask_name(
     .await
 }
 
+/// Elige una opción de una lista (p. ej. el álbum de destino). `None` si se cancela.
+pub async fn choose_item(
+    parent: &impl IsA<gtk::Widget>,
+    heading: &str,
+    confirm: &str,
+    items: &[String],
+) -> Option<usize> {
+    let labels: Vec<&str> = items.iter().map(String::as_str).collect();
+    let dropdown = gtk::DropDown::from_strings(&labels);
+    let dialog = adw::AlertDialog::new(Some(heading), None);
+    dialog.add_responses(&[("cancel", "Cancelar"), ("ok", confirm)]);
+    dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("ok"));
+    dialog.set_close_response("cancel");
+    dialog.set_extra_child(Some(&dropdown));
+    let response = dialog.choose_future(Some(parent)).await;
+    (response == "ok")
+        .then(|| dropdown.selected() as usize)
+        .filter(|i| *i < items.len())
+}
+
 /// Qué hacer con elementos que el usuario no puede leer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtectedChoice {
@@ -203,4 +224,13 @@ pub fn paths(model: &gio::ListModel) -> Vec<std::path::PathBuf> {
     (0..model.n_items())
         .filter_map(|i| model.item(i)?.downcast::<gio::File>().ok()?.path())
         .collect()
+}
+
+/// Cierra un diálogo al terminar el clic en curso: cerrarlo dentro del propio
+/// clic deja a GTK con un botón «pulsado» que bloquea el siguiente.
+pub fn close_later(dialog: &adw::Dialog) {
+    let dialog = dialog.clone();
+    gtk::glib::idle_add_local_once(move || {
+        dialog.close();
+    });
 }

@@ -4,6 +4,9 @@ use deck_core::{Node, NodeKind, format};
 
 /// Icono simbólico del tema para un elemento.
 pub fn icon_for(node: &Node) -> &'static str {
+    if node.kind == NodeKind::Album {
+        return "view-grid-symbolic";
+    }
     if node.kind.is_container() {
         return if node.shared {
             "folder-publicshare-symbolic"
