@@ -2,6 +2,7 @@
 name = "deck-core"
 description = "Dominio y puertos de Drive Deck: sin interfaz, sin procesos, sin red"
 version.workspace = true
+publish.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

@@ -3,6 +3,7 @@ resolver = "3"
 members = ["crates/deck-core", "crates/deck-cli", "crates/deck-helper", "crates/deck-app"]
 
 [workspace.package]
+publish = false
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.93"
