@@ -14,7 +14,7 @@ mod ui;
 
 pub const APP_ID: &str = "io.github.hades0413.DriveDeck";
 
-use relm4::gtk::{gio, prelude::*};
+use relm4::gtk::{gio, glib, prelude::*};
 
 /// Mensajes que llegan de fuera de la ventana (otra instancia, el gestor de
 /// archivos): `drive-deck archivo…` sube esos archivos en la app ya abierta.
@@ -31,6 +31,24 @@ fn main() {
     let app = relm4::RelmApp::new(APP_ID).with_broker(&BROKER);
     let gapp = relm4::main_application();
     gapp.set_flags(gio::ApplicationFlags::HANDLES_OPEN);
+    // `--version` se resuelve en el proceso lanzado, sin buscar ni activar la
+    // instancia que ya esté abierta.
+    gapp.add_main_option(
+        "version",
+        glib::Char::from(b'V'),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "Muestra la versión y sale",
+        None,
+    );
+    gapp.connect_handle_local_options(|_, options| {
+        if options.contains("version") {
+            println!("Drive Deck {}", env!("CARGO_PKG_VERSION"));
+            std::ops::ControlFlow::Break(glib::ExitCode::SUCCESS)
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
     // Solo la instancia principal recibe esto; una segunda ejecución entrega
     // los archivos y termina sin tocar nada más.
     gapp.connect_open(|app, files, _hint| {
